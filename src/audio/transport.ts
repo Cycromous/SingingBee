@@ -1,5 +1,8 @@
 import { PlannedChallenge } from '../game/planner';
 
+export const TRANSPORT_ANALYSER_FFT_SIZE = 256;
+export const TRANSPORT_SPECTRUM_BIN_COUNT = TRANSPORT_ANALYSER_FFT_SIZE / 2;
+
 export type TransportPhase = 'ready' | 'playing' | 'paused' | 'guessing' | 'finished';
 
 export interface TransportSnapshot {
@@ -7,6 +10,7 @@ export interface TransportSnapshot {
   currentTimeMs: number;
   durationMs: number;
   activeChallenge: PlannedChallenge | null;
+  lastRevealedChallenge: PlannedChallenge | null;
   activeChallengeNumber: number;
   totalChallenges: number;
   consumedChallengeIds: ReadonlySet<string>;
@@ -28,6 +32,7 @@ export function scheduleAudioSegment(
   startSec: number,
   endSec: number,
   whenSec = context.currentTime,
+  outputNode: AudioNode = context.destination,
 ): AudioBufferSourceNode {
   const clampedStart = Math.max(0, Math.min(startSec, buffer.duration));
   const clampedEnd = Math.max(clampedStart, Math.min(endSec, buffer.duration));
@@ -35,7 +40,7 @@ export function scheduleAudioSegment(
 
   const source = context.createBufferSource();
   source.buffer = buffer;
-  source.connect(context.destination);
+  source.connect(outputNode);
 
   if (durationSec > 0) {
     source.start(whenSec, clampedStart, durationSec);
@@ -62,6 +67,8 @@ export interface AudioTransportOptions {
  */
 export class AudioTransport {
   private ctx: AudioContext | null = null;
+  private analyser: AnalyserNode | null = null;
+  private analyserCtx: AudioContext | null = null;
   private buffer: AudioBuffer | null = null;
   private challenges: ReadonlyArray<PlannedChallenge> = [];
 
@@ -75,6 +82,7 @@ export class AudioTransport {
   private activeSource: AudioBufferSourceNode | null = null;
 
   private activeChallenge: PlannedChallenge | null = null;
+  private lastRevealedChallenge: PlannedChallenge | null = null;
   private consumedChallengeIds = new Set<string>();
   private revealedChallengeIds = new Set<string>();
   private audioResumeError: string | null = null;
@@ -112,6 +120,7 @@ export class AudioTransport {
       currentTimeMs,
       durationMs: this.durationMs,
       activeChallenge: this.activeChallenge,
+      lastRevealedChallenge: this.lastRevealedChallenge,
       activeChallengeNumber: activeIndex >= 0 ? activeIndex + 1 : this.consumedChallengeIds.size,
       totalChallenges: this.challenges.length,
       consumedChallengeIds: new Set(this.consumedChallengeIds),
@@ -121,11 +130,40 @@ export class AudioTransport {
   }
 
   getCurrentTimeMs(): number {
-    if (this.phase === 'playing' && this.ctx) {
+    if (this.phase === 'playing' && this.ctx && this.activeSource) {
       const elapsedMs = Math.max(0, (this.ctx.currentTime - this.segmentStartAudioTimeSec) * 1000);
       return Math.min(this.segmentEndMs, this.segmentStartOffsetMs + elapsedMs);
     }
     return this.offsetMs;
+  }
+
+  getSpectrumBinCount(): number {
+    return this.analyser?.frequencyBinCount ?? TRANSPORT_SPECTRUM_BIN_COUNT;
+  }
+
+  /**
+   * Reads live frequency magnitudes into a caller-owned buffer while playing.
+   * Returns false whenever audio is not actively playing or analysis is unavailable.
+   */
+  readSpectrum(target: Uint8Array<ArrayBuffer>): boolean {
+    if (
+      this.phase !== 'playing' ||
+      !this.activeSource ||
+      !this.analyser ||
+      !this.ctx ||
+      this.ctx.state !== 'running'
+    ) {
+      return false;
+    }
+    if (target.length < this.analyser.frequencyBinCount) {
+      return false;
+    }
+    try {
+      this.analyser.getByteFrequencyData(target);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   load(buffer: AudioBuffer, challenges: ReadonlyArray<PlannedChallenge>, existingContext?: AudioContext): void {
@@ -141,6 +179,7 @@ export class AudioTransport {
     this.segmentEndMs = this.durationMs;
     this.segmentTargetChallenge = null;
     this.activeChallenge = null;
+    this.lastRevealedChallenge = null;
     this.consumedChallengeIds.clear();
     this.revealedChallengeIds.clear();
     this.audioResumeError = null;
@@ -151,6 +190,7 @@ export class AudioTransport {
   async start(): Promise<void> {
     if (this.phase !== 'ready' || !this.buffer) return;
     this.offsetMs = 0;
+    this.phase = 'playing';
     await this.playNextSegmentFromOffset(0);
   }
 
@@ -174,6 +214,7 @@ export class AudioTransport {
 
   async resume(): Promise<void> {
     if (this.phase !== 'paused' || !this.buffer) return;
+    this.phase = 'playing';
     await this.playNextSegmentFromOffset(this.offsetMs);
   }
 
@@ -188,12 +229,15 @@ export class AudioTransport {
       return;
     }
 
-    // Immediately reveal the exact lyric and mark cue consumed
+    // Immediately reveal the exact lyric, mark cue consumed, and publish so UI updates even if resume is slow
     this.revealedChallengeIds.add(challenge.id);
     this.consumedChallengeIds.add(challenge.id);
+    this.lastRevealedChallenge = challenge;
     this.activeChallenge = null;
     this.offsetMs = challenge.cutAtMs;
     this.audioResumeError = null;
+    this.phase = 'playing';
+    this.emit();
 
     await this.playNextSegmentFromOffset(challenge.cutAtMs);
   }
@@ -210,7 +254,11 @@ export class AudioTransport {
   stopAndReset(): void {
     this.invalidateAndStopSource();
     this.offsetMs = 0;
+    this.segmentStartOffsetMs = 0;
+    this.segmentEndMs = this.durationMs;
+    this.segmentTargetChallenge = null;
     this.activeChallenge = null;
+    this.lastRevealedChallenge = null;
     this.consumedChallengeIds.clear();
     this.revealedChallengeIds.clear();
     this.audioResumeError = null;
@@ -220,9 +268,11 @@ export class AudioTransport {
 
   dispose(): void {
     this.invalidateAndStopSource();
+    this.disconnectAnalyser();
     this.buffer = null;
     this.challenges = [];
     this.activeChallenge = null;
+    this.lastRevealedChallenge = null;
     this.consumedChallengeIds.clear();
     this.revealedChallengeIds.clear();
     this.audioResumeError = null;
@@ -249,6 +299,7 @@ export class AudioTransport {
 
   private async ensureAudioContextRunning(): Promise<AudioContext> {
     if (!this.ctx || this.ctx.state === 'closed') {
+      this.disconnectAnalyser();
       this.ctx = this.createAudioContextFn();
     }
     if (this.ctx.state === 'suspended') {
@@ -258,6 +309,51 @@ export class AudioTransport {
       throw new Error(`Audio context is ${this.ctx.state}. Click Resume audio to continue.`);
     }
     return this.ctx;
+  }
+
+  private ensureOutputNode(ctx: AudioContext): AudioNode {
+    if (this.analyser && this.analyserCtx === ctx) {
+      return this.analyser;
+    }
+    this.disconnectAnalyser();
+
+    if (typeof ctx.createAnalyser !== 'function') {
+      return ctx.destination;
+    }
+
+    let created: AnalyserNode | null = null;
+    try {
+      created = ctx.createAnalyser();
+      created.fftSize = TRANSPORT_ANALYSER_FFT_SIZE;
+      created.smoothingTimeConstant = 0.72;
+      created.connect(ctx.destination);
+      this.analyser = created;
+      this.analyserCtx = ctx;
+      return created;
+    } catch {
+      if (created) {
+        try {
+          created.disconnect();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+      this.analyser = null;
+      this.analyserCtx = null;
+      return ctx.destination;
+    }
+  }
+
+  private disconnectAnalyser(): void {
+    if (this.analyser) {
+      try {
+        this.analyser.disconnect();
+      } catch {
+        // Ignore
+      }
+    }
+    this.analyser = null;
+    this.analyserCtx = null;
   }
 
   private async playNextSegmentFromOffset(startMs: number): Promise<void> {
@@ -303,8 +399,9 @@ export class AudioTransport {
     const startSec = clampedStartMs / 1000;
     const endSec = endMs / 1000;
 
+    const outputNode = this.ensureOutputNode(ctx);
     const whenSec = ctx.currentTime;
-    const source = scheduleAudioSegment(ctx, this.buffer, startSec, endSec, whenSec);
+    const source = scheduleAudioSegment(ctx, this.buffer, startSec, endSec, whenSec, outputNode);
 
     this.activeSource = source;
     this.segmentStartAudioTimeSec = whenSec;
@@ -318,6 +415,11 @@ export class AudioTransport {
       // Ignore any stale callback from a superseded segment/session
       if (myGen !== this.segmentGen) return;
       this.activeSource = null;
+      try {
+        source.disconnect();
+      } catch {
+        // Ignore
+      }
 
       if (nextChallenge) {
         this.enterGuessing(nextChallenge);

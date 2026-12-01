@@ -3,19 +3,29 @@ import { PlayableSong } from '../songs/types';
 import {
   ChallengePlan,
   generateFreshSeed,
+  getManualEligibleLineIndices,
+  ManualBlankPick,
+  ManualChallengePlanResult,
+  ManualOffsetMs,
   planChallenges,
+  planManualChallenges,
   PlannedChallenge,
 } from '../game/planner';
 import { buildLineSegments } from '../game/renderLine';
+import { selectStageLines, StageLineSelection } from '../game/stageLines';
 import { AudioTransport, TransportSnapshot } from '../audio/transport';
 import { decodePlayableSongAudio } from '../library/audioValidation';
 import { formatDurationMs, formatTimingQualityLabel } from './formatTime';
+import { ManualBlankPicker } from './ManualBlankPicker';
+import { StageAmbientBackdrop, StageSpectrumBand } from './StageBackdrop';
 
 export interface StageScreenProps {
   song: PlayableSong;
   initialSeed?: number;
   onExitToCatalog: () => void;
 }
+
+type SetupMode = 'random' | 'manual';
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -33,22 +43,33 @@ export const StageScreen: React.FC<StageScreenProps> = ({
   initialSeed,
   onExitToCatalog,
 }) => {
+  const [setupMode, setSetupMode] = useState<SetupMode>('random');
   const [requestedCount, setRequestedCount] = useState(3);
   const [seed, setSeed] = useState<number>(() => initialSeed ?? generateFreshSeed());
+  const [manualDraft, setManualDraft] = useState<Record<number, ManualOffsetMs>>({});
+  const [lockedChallenges, setLockedChallenges] = useState<ReadonlyArray<PlannedChallenge> | null>(
+    null,
+  );
   const [decodeState, setDecodeState] = useState<'loading' | 'ready' | 'error'>('loading');
   const [decodeError, setDecodeError] = useState<string | null>(null);
+  const [decodedDurationMs, setDecodedDurationMs] = useState<number>(song.durationMs);
 
   const transportRef = useRef<AudioTransport | null>(null);
   const audioBufferRef = useRef<AudioBuffer | null>(null);
   const revealBtnRef = useRef<HTMLButtonElement | null>(null);
   const startBtnRef = useRef<HTMLButtonElement | null>(null);
+  const progressFillRef = useRef<HTMLDivElement | null>(null);
+  const timeReadoutRef = useRef<HTMLSpanElement | null>(null);
+  const lastFormattedTimeRef = useRef<string>('');
   const revealInFlightRef = useRef(false);
+  const startInFlightRef = useRef(false);
 
   const [snapshot, setSnapshot] = useState<TransportSnapshot>({
     phase: 'ready',
     currentTimeMs: 0,
     durationMs: song.durationMs,
     activeChallenge: null,
+    lastRevealedChallenge: null,
     activeChallengeNumber: 0,
     totalChallenges: 0,
     consumedChallengeIds: new Set(),
@@ -56,10 +77,18 @@ export const StageScreen: React.FC<StageScreenProps> = ({
     audioResumeError: null,
   });
 
-  // Display time updated on animation frames ONLY for visual progress; never controls audio cuts.
-  const [displayTimeMs, setDisplayTimeMs] = useState(0);
+  const [stageLines, setStageLines] = useState<StageLineSelection>({
+    current: null,
+    previous: null,
+  });
 
-  const plan: ChallengePlan = useMemo(
+  const manualEligibleIndices = useMemo(
+    () => getManualEligibleLineIndices(song.lines),
+    [song.lines],
+  );
+  const supportsManualPicker = manualEligibleIndices.length > 0;
+
+  const randomPlan: ChallengePlan = useMemo(
     () =>
       planChallenges(song.lines, {
         requestedCount,
@@ -68,15 +97,55 @@ export const StageScreen: React.FC<StageScreenProps> = ({
     [song.lines, requestedCount, seed],
   );
 
-  // Create transport once and dispose on unmount or song change
+  const manualPicks: ManualBlankPick[] = useMemo(() => {
+    return Object.entries(manualDraft)
+      .map(([idxStr, offsetMs]) => ({
+        lineIndex: Number(idxStr),
+        offsetMs,
+      }))
+      .sort((a, b) => a.lineIndex - b.lineIndex);
+  }, [manualDraft]);
+
+  const manualPlan: ManualChallengePlanResult = useMemo(
+    () => planManualChallenges(song.lines, decodedDurationMs, manualPicks),
+    [song.lines, decodedDurationMs, manualPicks],
+  );
+
+  const activeChallenges: ReadonlyArray<PlannedChallenge> = useMemo(() => {
+    if (lockedChallenges !== null) {
+      return lockedChallenges;
+    }
+    if (setupMode === 'manual' && supportsManualPicker) {
+      return manualPlan.ok ? manualPlan.challenges : [];
+    }
+    return randomPlan.challenges;
+  }, [lockedChallenges, setupMode, supportsManualPicker, manualPlan, randomPlan.challenges]);
+
+  const syncProgressDom = useCallback((timeMs: number, durationMs: number) => {
+    if (progressFillRef.current) {
+      const pct = durationMs > 0 ? Math.min(100, Math.max(0, (timeMs / durationMs) * 100)) : 0;
+      progressFillRef.current.style.width = `${pct.toFixed(2)}%`;
+    }
+    if (timeReadoutRef.current) {
+      const formatted = `${formatDurationMs(timeMs)} / ${formatDurationMs(durationMs)}`;
+      if (formatted !== lastFormattedTimeRef.current) {
+        lastFormattedTimeRef.current = formatted;
+        timeReadoutRef.current.textContent = formatted;
+      }
+    }
+  }, []);
+
+  // Create transport once per song and dispose on unmount or song change
   useEffect(() => {
     const transport = new AudioTransport();
     transportRef.current = transport;
     const unsubscribe = transport.subscribe((next) => {
       setSnapshot(next);
-      setDisplayTimeMs(next.currentTimeMs);
       if (next.phase !== 'guessing') {
         revealInFlightRef.current = false;
+      }
+      if (next.phase !== 'ready') {
+        startInFlightRef.current = false;
       }
     });
 
@@ -85,6 +154,8 @@ export const StageScreen: React.FC<StageScreenProps> = ({
       transport.dispose();
       transportRef.current = null;
       audioBufferRef.current = null;
+      startInFlightRef.current = false;
+      revealInFlightRef.current = false;
     };
   }, [song.id]);
 
@@ -93,11 +164,14 @@ export const StageScreen: React.FC<StageScreenProps> = ({
     let cancelled = false;
     setDecodeState('loading');
     setDecodeError(null);
+    setDecodedDurationMs(song.durationMs);
 
     decodePlayableSongAudio(song)
       .then((buffer) => {
         if (cancelled) return;
         audioBufferRef.current = buffer;
+        const durationMs = Math.round(buffer.duration * 1000);
+        setDecodedDurationMs(durationMs);
         setDecodeState('ready');
       })
       .catch((err) => {
@@ -113,29 +187,63 @@ export const StageScreen: React.FC<StageScreenProps> = ({
     };
   }, [song]);
 
-  // Load decoded buffer & locked challenges into transport whenever ready or plan changes
+  // Sync visible lines and progress immediately whenever transport snapshot changes
   useEffect(() => {
-    if (decodeState !== 'ready' || !audioBufferRef.current || !transportRef.current) {
+    const effectiveDuration = snapshot.durationMs > 0 ? snapshot.durationMs : decodedDurationMs;
+    syncProgressDom(snapshot.currentTimeMs, effectiveDuration);
+
+    if (snapshot.phase === 'ready' || snapshot.phase === 'finished') {
+      setStageLines((prev) =>
+        prev.current === null && prev.previous === null ? prev : { current: null, previous: null },
+      );
       return;
     }
-    transportRef.current.load(audioBufferRef.current, plan.challenges);
-  }, [decodeState, plan]);
 
-  // Animation frame loop for UI display only (never triggers audio stop)
+    const nextLines = selectStageLines({
+      lines: song.lines,
+      currentTimeMs: snapshot.currentTimeMs,
+      phase: snapshot.phase,
+      activeChallenge: snapshot.activeChallenge,
+      lastRevealedChallenge: snapshot.lastRevealedChallenge,
+    });
+    setStageLines((prev) =>
+      prev.current === nextLines.current && prev.previous === nextLines.previous ? prev : nextLines,
+    );
+  }, [snapshot, song.lines, decodedDurationMs, syncProgressDom]);
+
+  // Animation frame loop for UI display only (never triggers audio stop, never rerenders unless lines change)
   useEffect(() => {
     if (snapshot.phase !== 'playing') return;
     let rafId = 0;
+    const durationMs = snapshot.durationMs > 0 ? snapshot.durationMs : decodedDurationMs;
+    const lastRevealed = snapshot.lastRevealedChallenge;
+
     const tick = () => {
-      if (transportRef.current) {
-        setDisplayTimeMs(transportRef.current.getCurrentTimeMs());
+      const transport = transportRef.current;
+      if (transport) {
+        const t = transport.getCurrentTimeMs();
+        syncProgressDom(t, durationMs);
+        const nextLines = selectStageLines({
+          lines: song.lines,
+          currentTimeMs: t,
+          phase: 'playing',
+          activeChallenge: null,
+          lastRevealedChallenge: lastRevealed,
+        });
+        setStageLines((prev) =>
+          prev.current === nextLines.current && prev.previous === nextLines.previous
+            ? prev
+            : nextLines,
+        );
       }
       rafId = requestAnimationFrame(tick);
     };
+
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [snapshot.phase]);
+  }, [snapshot.phase, snapshot.durationMs, snapshot.lastRevealedChallenge, decodedDurationMs, song.lines, syncProgressDom]);
 
-  // Auto-focus Reveal & continue on entering guessing
+  // Auto-focus Reveal & continue on entering guessing, and Start when entering Ready
   useEffect(() => {
     if (snapshot.phase === 'guessing') {
       revealBtnRef.current?.focus();
@@ -144,10 +252,72 @@ export const StageScreen: React.FC<StageScreenProps> = ({
     }
   }, [snapshot.phase, decodeState]);
 
+  const handleToggleManualLine = useCallback((lineIndex: number) => {
+    setManualDraft((prev) => {
+      if (Object.prototype.hasOwnProperty.call(prev, lineIndex)) {
+        const next = { ...prev };
+        delete next[lineIndex];
+        return next;
+      }
+      return { ...prev, [lineIndex]: 0 };
+    });
+  }, []);
+
+  const handleChangeManualOffset = useCallback((lineIndex: number, offsetMs: ManualOffsetMs) => {
+    setManualDraft((prev) => {
+      if (!Object.prototype.hasOwnProperty.call(prev, lineIndex)) {
+        return prev;
+      }
+      if (prev[lineIndex] === offsetMs) {
+        return prev;
+      }
+      return { ...prev, [lineIndex]: offsetMs };
+    });
+  }, []);
+
+  const canStart =
+    decodeState === 'ready' &&
+    snapshot.phase === 'ready' &&
+    (setupMode === 'manual' && supportsManualPicker
+      ? manualPlan.ok && manualPlan.challenges.length > 0
+      : randomPlan.challenges.length > 0);
+
   const handleStart = useCallback(() => {
-    if (plan.challenges.length === 0) return;
-    void transportRef.current?.start();
-  }, [plan.challenges.length]);
+    if (startInFlightRef.current) return;
+    if (decodeState !== 'ready' || snapshot.phase !== 'ready') return;
+    const buffer = audioBufferRef.current;
+    const transport = transportRef.current;
+    if (!buffer || !transport) return;
+
+    let chosenChallenges: ReadonlyArray<PlannedChallenge>;
+    if (setupMode === 'manual' && supportsManualPicker) {
+      const validated = planManualChallenges(song.lines, Math.round(buffer.duration * 1000), manualPicks);
+      if (!validated.ok || validated.challenges.length === 0) {
+        return;
+      }
+      chosenChallenges = validated.challenges;
+    } else {
+      if (randomPlan.challenges.length === 0) {
+        return;
+      }
+      chosenChallenges = randomPlan.challenges;
+    }
+
+    startInFlightRef.current = true;
+    setLockedChallenges(chosenChallenges);
+    transport.load(buffer, chosenChallenges);
+    void transport.start().finally(() => {
+      startInFlightRef.current = false;
+    });
+  }, [
+    decodeState,
+    snapshot.phase,
+    setupMode,
+    supportsManualPicker,
+    song.lines,
+    manualPicks,
+    randomPlan.challenges,
+  ]);
 
   const handlePause = useCallback(() => {
     transportRef.current?.pause();
@@ -169,8 +339,14 @@ export const StageScreen: React.FC<StageScreenProps> = ({
   }, []);
 
   const handlePlayAgain = useCallback(() => {
-    setSeed(generateFreshSeed());
-  }, []);
+    startInFlightRef.current = false;
+    revealInFlightRef.current = false;
+    setLockedChallenges(null);
+    transportRef.current?.stopAndReset();
+    if (setupMode === 'random') {
+      setSeed(generateFreshSeed());
+    }
+  }, [setupMode]);
 
   const handleExit = useCallback(() => {
     transportRef.current?.dispose();
@@ -217,61 +393,16 @@ export const StageScreen: React.FC<StageScreenProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [snapshot.phase, handleReveal, handlePause, handleResume]);
 
-  // Map lineIndex -> PlannedChallenge for O(1) lookup
+  // Map lineIndex -> PlannedChallenge from locked run (or draft while ready)
   const challengeByLineIndex = useMemo(() => {
     const map = new Map<number, PlannedChallenge>();
-    for (const c of plan.challenges) {
+    for (const c of activeChallenges) {
       map.set(c.lineIndex, c);
     }
     return map;
-  }, [plan.challenges]);
+  }, [activeChallenges]);
 
-  // Determine which lines to show on stage (NEVER expose upcoming lines!)
-  const stageLineIndices = useMemo(() => {
-    if (snapshot.phase === 'guessing' && snapshot.activeChallenge) {
-      const curr = snapshot.activeChallenge.lineIndex;
-      const prev =
-        snapshot.activeChallenge.clueLineIndex !== null
-          ? snapshot.activeChallenge.clueLineIndex
-          : curr > 0
-            ? curr - 1
-            : null;
-      return { current: curr, previous: prev };
-    }
-
-    const t = displayTimeMs;
-    let activeIdx: number | null = null;
-    let lastStartedIdx: number | null = null;
-
-    for (let i = 0; i < song.lines.length; i += 1) {
-      const line = song.lines[i];
-      if (t >= line.startMs && t < line.endMs) {
-        activeIdx = i;
-        break;
-      }
-      if (t >= line.startMs) {
-        lastStartedIdx = i;
-      }
-    }
-
-    if (activeIdx !== null) {
-      return {
-        current: activeIdx,
-        previous: activeIdx > 0 ? activeIdx - 1 : null,
-      };
-    }
-
-    // Between lines: show the most recently finished line as previous context; never leak upcoming line
-    return {
-      current: null,
-      previous: lastStartedIdx,
-    };
-  }, [snapshot.phase, snapshot.activeChallenge, displayTimeMs, song.lines]);
-
-  const progressPct =
-    snapshot.durationMs > 0
-      ? Math.min(100, Math.max(0, (displayTimeMs / snapshot.durationMs) * 100))
-      : 0;
+  const displayDurationMs = snapshot.durationMs > 0 ? snapshot.durationMs : decodedDurationMs;
 
   const renderLine = (lineIndex: number, isCurrent: boolean) => {
     const line = song.lines[lineIndex];
@@ -281,8 +412,10 @@ export const StageScreen: React.FC<StageScreenProps> = ({
 
     return (
       <p
-        className={isCurrent ? 'stage-line-current' : 'stage-line-previous'}
+        key={isCurrent ? `current-line-${lineIndex}` : `previous-line-${lineIndex}`}
+        className={isCurrent ? 'stage-line-current stage-line-enter' : 'stage-line-previous'}
         data-testid={isCurrent ? 'stage-current-line' : 'stage-previous-line'}
+        data-line-index={lineIndex}
       >
         {segments.map((seg, idx) => {
           if (seg.kind === 'blank') {
@@ -313,6 +446,8 @@ export const StageScreen: React.FC<StageScreenProps> = ({
 
   return (
     <main className="stage-shell" data-phase={snapshot.phase}>
+      <StageAmbientBackdrop phase={snapshot.phase} />
+
       <header className="stage-topbar">
         <div className="stage-song-identity">
           <span className="stage-song-title">{song.title}</span>
@@ -321,17 +456,17 @@ export const StageScreen: React.FC<StageScreenProps> = ({
         </div>
 
         <div className="stage-status-group">
-          {plan.challenges.length > 0 && (
+          {activeChallenges.length > 0 && (
             <span className="challenge-counter" data-testid="challenge-counter">
               {snapshot.phase === 'guessing'
-                ? `Challenge ${snapshot.activeChallengeNumber} of ${plan.challenges.length}`
+                ? `Challenge ${snapshot.activeChallengeNumber} of ${activeChallenges.length}`
                 : snapshot.phase === 'finished'
-                  ? `${plan.challenges.length} of ${plan.challenges.length} completed`
-                  : `Challenges: ${snapshot.consumedChallengeIds.size} / ${plan.challenges.length}`}
+                  ? `${activeChallenges.length} of ${activeChallenges.length} completed`
+                  : `Challenges: ${snapshot.consumedChallengeIds.size} / ${activeChallenges.length}`}
             </span>
           )}
-          <span className="time-readout">
-            {formatDurationMs(displayTimeMs)} / {formatDurationMs(snapshot.durationMs)}
+          <span ref={timeReadoutRef} className="time-readout" data-testid="time-readout">
+            {formatDurationMs(snapshot.currentTimeMs)} / {formatDurationMs(displayDurationMs)}
           </span>
           <button type="button" className="btn btn-ghost" onClick={handleExit}>
             Exit
@@ -340,7 +475,7 @@ export const StageScreen: React.FC<StageScreenProps> = ({
       </header>
 
       <div className="progress-track" aria-hidden="true">
-        <div className="progress-fill" style={{ width: `${progressPct}%` }} />
+        <div ref={progressFillRef} className="progress-fill" style={{ width: '0%' }} />
       </div>
 
       {snapshot.audioResumeError && (
@@ -370,47 +505,103 @@ export const StageScreen: React.FC<StageScreenProps> = ({
         )}
 
         {decodeState === 'ready' && snapshot.phase === 'ready' && (
-          <div className="stage-panel">
+          <div className="stage-panel stage-panel-ready">
             <p className="eyebrow">Ready on stage</p>
             <h1 className="stage-ready-title">{song.title}</h1>
             <p className="stage-subtext">
-              {song.artist} · {formatDurationMs(snapshot.durationMs)} ·{' '}
+              {song.artist} · {formatDurationMs(displayDurationMs)} ·{' '}
               {formatTimingQualityLabel(song.timingQuality)}
             </p>
 
-            <div className="challenge-picker">
-              <label htmlFor="challenge-count-select">Challenges this run:</label>
-              <select
-                id="challenge-count-select"
-                value={requestedCount}
-                onChange={(e) => setRequestedCount(Number(e.target.value))}
-              >
-                {[1, 2, 3, 4, 5].map((n) => (
-                  <option key={n} value={n}>
-                    {n} {n === 1 ? 'challenge' : 'challenges'}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            {plan.challenges.length === 0 ? (
-              <div className="alert alert-error" role="alert">
-                This song has no eligible lyric cues (challenges require non-instrumental lyrics
-                starting after 0:05). Choose another song or update the lyric timestamps.
+            {supportsManualPicker && (
+              <div className="setup-mode-toggle" role="group" aria-label="Challenge setup mode">
+                <button
+                  type="button"
+                  className={`btn btn-sm setup-mode-btn${setupMode === 'random' ? ' setup-mode-btn-active' : ''}`}
+                  aria-pressed={setupMode === 'random'}
+                  onClick={() => setSetupMode('random')}
+                >
+                  Random
+                </button>
+                <button
+                  type="button"
+                  className={`btn btn-sm setup-mode-btn${setupMode === 'manual' ? ' setup-mode-btn-active' : ''}`}
+                  aria-pressed={setupMode === 'manual'}
+                  onClick={() => setSetupMode('manual')}
+                >
+                  Pick lines
+                </button>
               </div>
+            )}
+
+            {setupMode === 'random' || !supportsManualPicker ? (
+              <>
+                <div className="challenge-picker">
+                  <label htmlFor="challenge-count-select">Challenges this run:</label>
+                  <select
+                    id="challenge-count-select"
+                    value={requestedCount}
+                    onChange={(e) => setRequestedCount(Number(e.target.value))}
+                  >
+                    {[1, 2, 3, 4, 5].map((n) => (
+                      <option key={n} value={n}>
+                        {n} {n === 1 ? 'challenge' : 'challenges'}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {randomPlan.challenges.length === 0 ? (
+                  <div className="alert alert-error" role="alert">
+                    This song has no eligible lyric cues (challenges require non-instrumental lyrics
+                    starting after 0:05). Choose another song or update the lyric timestamps.
+                  </div>
+                ) : (
+                  <>
+                    <p className="stage-fit-note" data-testid="ready-challenge-summary">
+                      {randomPlan.challenges.length === requestedCount
+                        ? `${randomPlan.challenges.length} ${randomPlan.challenges.length === 1 ? 'challenge' : 'challenges'} locked for this run.`
+                        : `${randomPlan.challenges.length} of ${requestedCount} requested challenges fit with 8-second spacing.`}
+                    </p>
+                    <div className="stage-actions">
+                      <button
+                        ref={startBtnRef}
+                        type="button"
+                        className="btn btn-primary btn-xl"
+                        onClick={handleStart}
+                        disabled={!canStart}
+                      >
+                        Start
+                      </button>
+                    </div>
+                  </>
+                )}
+              </>
             ) : (
               <>
-                <p className="stage-fit-note" data-testid="ready-challenge-summary">
-                  {plan.challenges.length === requestedCount
-                    ? `${plan.challenges.length} ${plan.challenges.length === 1 ? 'challenge' : 'challenges'} locked for this run.`
-                    : `${plan.challenges.length} of ${requestedCount} requested challenges fit with 8-second spacing.`}
-                </p>
+                <ManualBlankPicker
+                  lines={song.lines}
+                  selectedOffsets={manualDraft}
+                  issues={manualPlan.issues}
+                  onToggleLine={handleToggleManualLine}
+                  onChangeOffset={handleChangeManualOffset}
+                />
+
+                {manualPlan.ok && (
+                  <p className="stage-fit-note" data-testid="ready-challenge-summary">
+                    {manualPlan.challenges.length}{' '}
+                    {manualPlan.challenges.length === 1 ? 'hand-picked blank' : 'hand-picked blanks'}{' '}
+                    ready to lock on Start.
+                  </p>
+                )}
+
                 <div className="stage-actions">
                   <button
                     ref={startBtnRef}
                     type="button"
                     className="btn btn-primary btn-xl"
                     onClick={handleStart}
+                    disabled={!canStart}
                   >
                     Start
                   </button>
@@ -437,19 +628,20 @@ export const StageScreen: React.FC<StageScreenProps> = ({
               )}
 
               <div className="lyrics-box">
-                {stageLineIndices.previous !== null &&
-                  renderLine(stageLineIndices.previous, false)}
+                {stageLines.previous !== null && renderLine(stageLines.previous, false)}
 
-                {stageLineIndices.current !== null ? (
-                  renderLine(stageLineIndices.current, true)
+                {stageLines.current !== null ? (
+                  renderLine(stageLines.current, true)
                 ) : (
                   <p className="stage-line-waiting" data-testid="stage-waiting">
-                    {displayTimeMs < (song.lines[0]?.startMs ?? 0)
+                    {stageLines.previous === null
                       ? 'Listen to the intro…'
                       : '♪ Instrumental / between lines ♪'}
                   </p>
                 )}
               </div>
+
+              <StageSpectrumBand transportRef={transportRef} phase={snapshot.phase} />
 
               <div className="stage-controls">
                 {snapshot.phase === 'playing' && (
@@ -500,8 +692,8 @@ export const StageScreen: React.FC<StageScreenProps> = ({
           <div className="stage-panel" data-testid="finished-panel">
             <p className="eyebrow">Song complete</p>
             <h1 className="stage-ready-title">
-              {plan.challenges.length}{' '}
-              {plan.challenges.length === 1 ? 'challenge' : 'challenges'} played!
+              {activeChallenges.length}{' '}
+              {activeChallenges.length === 1 ? 'challenge' : 'challenges'} played!
             </h1>
             <p className="stage-subtext">
               {song.title} — {song.artist}

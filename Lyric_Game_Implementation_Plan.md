@@ -1,5 +1,7 @@
 # Fill the Chorus | Implementation plan
 
+For the live-stage upgrade to the existing game, use the [Animated Live Lyric-Video Stage implementation plan and agent prompt](docs/superpowers/plans/2026-12-01-animated-live-stage.md).
+
 Build an original, single-screen music game for a host and players in the same room. The host pastes a Spotify track link, starts the song, and watches the lyrics advance. At a randomly selected phrase, the music cuts out before the singer gives away the words. Players sing their guess. The host presses **Reveal & continue** once. The missing words appear and the recording resumes from the cut, letting everyone hear the answer.
 
 ## 1. What a Spotify link can do

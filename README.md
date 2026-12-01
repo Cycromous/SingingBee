@@ -140,3 +140,21 @@ Spotify track links are parsed **entirely on your device** using the standard `U
 - **Ready:** `Enter` or `Space` on focused **Start** button.
 - **Playing / Paused:** `P` to pause/resume (shortcuts never intercept typing inside form inputs).
 - **Guessing:** `Enter` or `Space` activates the auto-focused **Reveal & continue** button once (held-key repeats and duplicate clicks are ignored).
+
+---
+
+## Hosting a live round (Animated Live Stage)
+
+1. **Open a song** from the catalog, by pasting its local Spotify track link, or by clicking **Play demo**.
+2. **Choose your blanking mode on Ready:**
+   - **Random** (default): chooses 1–5 spaced blanks automatically (the only mode shown for wholly word-timed tracks like the built-in demo).
+   - **Pick lines** (shown on line-timed LRC and mixed tracks): opens a host preparation checklist with exact millisecond timestamps and lyric text so you can choose specific occurrences before projecting. Switching between **Random** and **Pick lines** preserves your draft for the current song visit.
+3. **Calibrate per-line stop offsets (−100 / 0 / +100 ms):**
+   - **−100 ms** stops audio 100 ms *before* the normalized LRC timestamp—useful when the singer enters slightly early or to leave extra breathing room. Pressing **Reveal & continue** displays the full line immediately and resumes from that earlier stop without flickering back to the previous line.
+   - **0 ms** stops audio right on the normalized LRC timestamp.
+   - **+100 ms** stops audio 100 ms *after* the normalized LRC timestamp—useful when an LRC tag is slightly early. The line enters already masked at its original start, stops at the +100 ms boundary, and resumes from that same boundary on reveal.
+   - Invalid offsets (before `00:00.000`, at/past line end or track end, or colliding/reversed stops) are flagged inline and block **Start** until corrected.
+4. **Press Start** to lock the selected challenges and unmount the host picker so no unrevealed lyrics exist in the stage DOM or accessibility tree. The low-contrast ambient backdrop and 16-bar audio-reactive spectrum respond to the live Web Audio output, settle when paused or guessing, and honor `prefers-reduced-motion`.
+5. **Run the round & replay:** Press **Reveal & continue** (or `Space` / `Enter`) once at each stop to display the exact answer and resume audio from the adjusted cut. After the outro:
+   - **Play again** returns to **Ready**—drawing a fresh seed in **Random** mode, or keeping your hand-picked lines ready to replay or tweak in **Pick lines** mode.
+   - **Choose another song** releases audio resources and returns to the catalog (reopening the song starts a fresh setup).

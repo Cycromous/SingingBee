@@ -37,11 +37,73 @@ export interface PlanOptions {
   maxSpanWords?: number;
 }
 
+export const MANUAL_OFFSET_OPTIONS = [-100, 0, 100] as const;
+export type ManualOffsetMs = (typeof MANUAL_OFFSET_OPTIONS)[number];
+
+const SUPPORTED_MANUAL_OFFSETS = new Set<number>(MANUAL_OFFSET_OPTIONS);
+
+export interface ManualBlankPick {
+  readonly lineIndex: number;
+  readonly offsetMs: number;
+}
+
+export type ManualPlanIssueCode =
+  | 'empty-selection'
+  | 'invalid-duration'
+  | 'invalid-line-index'
+  | 'duplicate-line-index'
+  | 'ineligible-line'
+  | 'unsupported-offset'
+  | 'out-of-bounds-cut'
+  | 'timing-collision';
+
+export interface ManualPlanIssue {
+  readonly lineIndex: number | null;
+  readonly code: ManualPlanIssueCode;
+  readonly message: string;
+}
+
+export type ManualChallengePlanResult =
+  | {
+      readonly ok: true;
+      readonly challenges: ReadonlyArray<PlannedChallenge>;
+      readonly issues: readonly [];
+    }
+  | {
+      readonly ok: false;
+      readonly challenges: readonly [];
+      readonly issues: ReadonlyArray<ManualPlanIssue>;
+    };
+
 export interface ChallengePlan {
   readonly seed: number;
   readonly requestedCount: number;
   readonly eligibleLineCount: number;
   readonly challenges: ReadonlyArray<PlannedChallenge>;
+}
+
+/**
+ * Returns true if a normalized line can be manually picked as a whole-line blank.
+ * Word-timed rows stay in the random path; instrumental/empty rows are ineligible.
+ */
+export function isManualEligibleLine(line: LyricLine): boolean {
+  if (isInstrumentalOrEmpty(line.text)) {
+    return false;
+  }
+  if (Array.isArray(line.words) && line.words.length > 0) {
+    return false;
+  }
+  return true;
+}
+
+export function getManualEligibleLineIndices(lines: ReadonlyArray<LyricLine>): number[] {
+  const indices: number[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    if (isManualEligibleLine(lines[i])) {
+      indices.push(i);
+    }
+  }
+  return indices;
 }
 
 /**
@@ -77,13 +139,53 @@ interface Candidate {
   clueLineIndex: number | null;
 }
 
-function findPrecedingNonEmptyLineIndex(lines: ReadonlyArray<LyricLine>, lineIndex: number): number | null {
+function findPrecedingSungClueLineIndex(
+  lines: ReadonlyArray<LyricLine>,
+  lineIndex: number,
+  effectiveCutMs?: number,
+): number | null {
   for (let i = lineIndex - 1; i >= 0; i -= 1) {
-    if (!isInstrumentalOrEmpty(lines[i].text)) {
-      return i;
-    }
+    const candidate = lines[i];
+    if (isInstrumentalOrEmpty(candidate.text)) continue;
+    if (effectiveCutMs !== undefined && candidate.startMs > effectiveCutMs) continue;
+    return i;
   }
   return null;
+}
+
+function buildWholeLineCandidate(
+  lines: ReadonlyArray<LyricLine>,
+  lineIndex: number,
+  cutAtMs: number,
+): Candidate {
+  const line = lines[lineIndex];
+  return {
+    lineIndex,
+    mode: 'whole-line',
+    cutAtMs,
+    lineStartMs: line.startMs,
+    lineEndMs: line.endMs,
+    hiddenWordRanges: [],
+    answerText: line.text,
+    clueLineIndex: findPrecedingSungClueLineIndex(lines, lineIndex, cutAtMs),
+  };
+}
+
+function freezeChallenges(candidates: ReadonlyArray<Candidate>): ReadonlyArray<PlannedChallenge> {
+  const frozen: PlannedChallenge[] = candidates.map((c, idx) =>
+    Object.freeze({
+      id: `cue-${idx + 1}-line-${c.lineIndex}-at-${c.cutAtMs}`,
+      lineIndex: c.lineIndex,
+      mode: c.mode,
+      cutAtMs: c.cutAtMs,
+      lineStartMs: c.lineStartMs,
+      lineEndMs: c.lineEndMs,
+      hiddenWordRanges: Object.freeze(c.hiddenWordRanges.map((r) => Object.freeze({ ...r }))),
+      answerText: c.answerText,
+      clueLineIndex: c.clueLineIndex,
+    }),
+  );
+  return Object.freeze(frozen);
 }
 
 function buildCandidateForLine(
@@ -147,7 +249,7 @@ function buildCandidateForLine(
       lineEndMs: line.endMs,
       hiddenWordRanges,
       answerText,
-      clueLineIndex: findPrecedingNonEmptyLineIndex(lines, lineIndex),
+      clueLineIndex: findPrecedingSungClueLineIndex(lines, lineIndex, firstWord.startMs),
     };
   }
 
@@ -156,16 +258,7 @@ function buildCandidateForLine(
     return null;
   }
 
-  return {
-    lineIndex,
-    mode: 'whole-line',
-    cutAtMs: line.startMs,
-    lineStartMs: line.startMs,
-    lineEndMs: line.endMs,
-    hiddenWordRanges: [],
-    answerText: line.text,
-    clueLineIndex: findPrecedingNonEmptyLineIndex(lines, lineIndex),
-  };
+  return buildWholeLineCandidate(lines, lineIndex, line.startMs);
 }
 
 /**
@@ -284,24 +377,180 @@ export function planChallenges(
   // Ensure strictly sorted by cutAtMs and frozen
   selected.sort((a, b) => a.cutAtMs - b.cutAtMs || a.lineIndex - b.lineIndex);
 
-  const challenges: PlannedChallenge[] = selected.map((c, idx) =>
-    Object.freeze({
-      id: `cue-${idx + 1}-line-${c.lineIndex}-at-${c.cutAtMs}`,
-      lineIndex: c.lineIndex,
-      mode: c.mode,
-      cutAtMs: c.cutAtMs,
-      lineStartMs: c.lineStartMs,
-      lineEndMs: c.lineEndMs,
-      hiddenWordRanges: Object.freeze(c.hiddenWordRanges.map((r) => Object.freeze({ ...r }))),
-      answerText: c.answerText,
-      clueLineIndex: c.clueLineIndex,
-    }),
-  );
+  const challenges = freezeChallenges(selected);
 
   return Object.freeze({
     seed: options.seed,
     requestedCount,
     eligibleLineCount: candidates.length,
-    challenges: Object.freeze(challenges),
+    challenges,
+  });
+}
+
+/**
+ * Pure, deterministic manual challenge compiler.
+ * Consumes zero random values. Validates every pick against decoded duration,
+ * line eligibility, supported offsets (-100, 0, +100 ms), bounds, and
+ * strictly increasing effective cuts in original occurrence order.
+ */
+export function planManualChallenges(
+  lines: ReadonlyArray<LyricLine>,
+  durationMs: number,
+  picks: ReadonlyArray<ManualBlankPick>,
+): ManualChallengePlanResult {
+  const issues: ManualPlanIssue[] = [];
+
+  if (!Number.isFinite(durationMs) || durationMs <= 0) {
+    issues.push({
+      lineIndex: null,
+      code: 'invalid-duration',
+      message: 'Track duration must be greater than zero.',
+    });
+  }
+
+  if (picks.length === 0) {
+    issues.push({
+      lineIndex: null,
+      code: 'empty-selection',
+      message: 'Select at least one line to start a manual round.',
+    });
+  }
+
+  const seenIndices = new Set<number>();
+  const validEntries: Array<{ lineIndex: number; cutAtMs: number }> = [];
+
+  for (const pick of picks) {
+    if (!Number.isInteger(pick.lineIndex) || pick.lineIndex < 0 || pick.lineIndex >= lines.length) {
+      issues.push({
+        lineIndex: Number.isInteger(pick.lineIndex) ? pick.lineIndex : null,
+        code: 'invalid-line-index',
+        message: `Line selection ${String(pick.lineIndex)} does not match a lyric occurrence in this song.`,
+      });
+      continue;
+    }
+
+    if (seenIndices.has(pick.lineIndex)) {
+      issues.push({
+        lineIndex: pick.lineIndex,
+        code: 'duplicate-line-index',
+        message: 'This occurrence was selected more than once.',
+      });
+      continue;
+    }
+    seenIndices.add(pick.lineIndex);
+
+    const line = lines[pick.lineIndex];
+    let rowHasError = false;
+
+    if (!Number.isInteger(pick.offsetMs) || !SUPPORTED_MANUAL_OFFSETS.has(pick.offsetMs)) {
+      issues.push({
+        lineIndex: pick.lineIndex,
+        code: 'unsupported-offset',
+        message: 'Offset must be -100, 0, or +100 ms.',
+      });
+      rowHasError = true;
+    }
+
+    if (isInstrumentalOrEmpty(line.text)) {
+      issues.push({
+        lineIndex: pick.lineIndex,
+        code: 'ineligible-line',
+        message: 'Instrumental or empty rows cannot be chosen as lyric blanks.',
+      });
+      rowHasError = true;
+    } else if (Array.isArray(line.words) && line.words.length > 0) {
+      issues.push({
+        lineIndex: pick.lineIndex,
+        code: 'ineligible-line',
+        message: 'Word-timed lines use Random mode rather than manual whole-line picks.',
+      });
+      rowHasError = true;
+    }
+
+    if (rowHasError) {
+      continue;
+    }
+
+    const cutAtMs = line.startMs + pick.offsetMs;
+
+    if (cutAtMs < 0) {
+      issues.push({
+        lineIndex: pick.lineIndex,
+        code: 'out-of-bounds-cut',
+        message: `Adjusted stop (${cutAtMs} ms) is before 00:00.000. Choose 0 ms or +100 ms.`,
+      });
+      continue;
+    }
+
+    if (Number.isFinite(durationMs) && durationMs > 0 && cutAtMs >= durationMs) {
+      issues.push({
+        lineIndex: pick.lineIndex,
+        code: 'out-of-bounds-cut',
+        message: 'Adjusted stop reaches or exceeds the track duration. Choose 0 ms or -100 ms.',
+      });
+      continue;
+    }
+
+    if (cutAtMs >= line.endMs) {
+      issues.push({
+        lineIndex: pick.lineIndex,
+        code: 'out-of-bounds-cut',
+        message: 'Adjusted stop reaches or passes the end of this line. Choose 0 ms or -100 ms.',
+      });
+      continue;
+    }
+
+    validEntries.push({ lineIndex: pick.lineIndex, cutAtMs });
+  }
+
+  // Check strictly increasing effective cuts in original occurrence order
+  validEntries.sort((a, b) => a.lineIndex - b.lineIndex);
+  const collidedLineIndices = new Set<number>();
+  for (let i = 1; i < validEntries.length; i += 1) {
+    const prev = validEntries[i - 1];
+    const curr = validEntries[i];
+    if (curr.cutAtMs <= prev.cutAtMs) {
+      if (!collidedLineIndices.has(prev.lineIndex)) {
+        collidedLineIndices.add(prev.lineIndex);
+        issues.push({
+          lineIndex: prev.lineIndex,
+          code: 'timing-collision',
+          message:
+            curr.cutAtMs === prev.cutAtMs
+              ? 'Adjusted stop collides with the next selected line at the same timestamp.'
+              : 'Adjusted stop moves past the next selected line. Reduce or clear the offset.',
+        });
+      }
+      if (!collidedLineIndices.has(curr.lineIndex)) {
+        collidedLineIndices.add(curr.lineIndex);
+        issues.push({
+          lineIndex: curr.lineIndex,
+          code: 'timing-collision',
+          message:
+            curr.cutAtMs === prev.cutAtMs
+              ? 'Adjusted stop collides with the previous selected line at the same timestamp.'
+              : 'Adjusted stop moves before the previous selected line. Adjust or clear the offset.',
+        });
+      }
+    }
+  }
+
+  if (issues.length > 0) {
+    return Object.freeze({
+      ok: false as const,
+      challenges: Object.freeze([] as const),
+      issues: Object.freeze(issues.map((issue) => Object.freeze(issue))),
+    });
+  }
+
+  const candidates = validEntries.map((entry) =>
+    buildWholeLineCandidate(lines, entry.lineIndex, entry.cutAtMs),
+  );
+  const challenges = freezeChallenges(candidates);
+
+  return Object.freeze({
+    ok: true as const,
+    challenges,
+    issues: Object.freeze([] as const),
   });
 }

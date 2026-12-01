@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { AudioTransport } from '../../src/audio/transport';
+import {
+  AudioTransport,
+  TRANSPORT_ANALYSER_FFT_SIZE,
+  TRANSPORT_SPECTRUM_BIN_COUNT,
+} from '../../src/audio/transport';
 import { PlannedChallenge } from '../../src/game/planner';
 
 interface MockSource {
@@ -7,33 +11,63 @@ interface MockSource {
   onended: (() => void) | null;
   startedAt?: { when: number; offset: number; duration?: number };
   stopped: boolean;
-  connect: () => void;
+  connectedTo: unknown[];
+  disconnectedCount: number;
+  connect: (dest: unknown) => void;
   disconnect: () => void;
   start: (when?: number, offset?: number, duration?: number) => void;
   stop: () => void;
 }
 
-function createMockAudioEnv() {
+interface MockAnalyser {
+  fftSize: number;
+  smoothingTimeConstant: number;
+  readonly frequencyBinCount: number;
+  connectedTo: unknown[];
+  disconnectedCount: number;
+  connect: (dest: unknown) => void;
+  disconnect: () => void;
+  getByteFrequencyData: (target: Uint8Array) => void;
+}
+
+interface MockAudioEnvOptions {
+  analyserMode?: 'normal' | 'missing' | 'throws';
+  sampleFillValue?: number;
+}
+
+function createMockAudioEnv(options: MockAudioEnvOptions = {}) {
   const sources: MockSource[] = [];
+  const analysers: MockAnalyser[] = [];
   let currentTime = 0;
   let state: AudioContextState = 'running';
   let resumeShouldFail = false;
+  let resumeBlocker: { promise: Promise<void>; resolve: () => void } | null = null;
+  const analyserMode = options.analyserMode ?? 'normal';
+  let sampleFillValue = options.sampleFillValue ?? 144;
 
-  const ctx = {
+  const destination = { kind: 'destination' };
+
+  const baseCtx: Record<string, unknown> = {
     get currentTime() {
       return currentTime;
     },
     get state() {
       return state;
     },
-    destination: {},
+    destination,
     createBufferSource() {
       const src: MockSource = {
         buffer: null,
         onended: null,
         stopped: false,
-        connect() {},
-        disconnect() {},
+        connectedTo: [],
+        disconnectedCount: 0,
+        connect(dest: unknown) {
+          src.connectedTo.push(dest);
+        },
+        disconnect() {
+          src.disconnectedCount += 1;
+        },
         start(when = 0, offset = 0, duration?: number) {
           src.startedAt = { when, offset, duration };
         },
@@ -45,6 +79,9 @@ function createMockAudioEnv() {
       return src as unknown as AudioBufferSourceNode;
     },
     async resume() {
+      if (resumeBlocker) {
+        await resumeBlocker.promise;
+      }
       if (resumeShouldFail) {
         throw new Error('Output device unavailable');
       }
@@ -53,14 +90,45 @@ function createMockAudioEnv() {
     async close() {
       state = 'closed';
     },
-  } as unknown as AudioContext;
+  };
 
+  if (analyserMode !== 'missing') {
+    baseCtx.createAnalyser = () => {
+      if (analyserMode === 'throws') {
+        throw new Error('Analyser unsupported');
+      }
+      const analyser: MockAnalyser = {
+        fftSize: 2048,
+        smoothingTimeConstant: 0.8,
+        get frequencyBinCount() {
+          return this.fftSize / 2;
+        },
+        connectedTo: [],
+        disconnectedCount: 0,
+        connect(dest: unknown) {
+          analyser.connectedTo.push(dest);
+        },
+        disconnect() {
+          analyser.disconnectedCount += 1;
+        },
+        getByteFrequencyData(target: Uint8Array) {
+          target.fill(sampleFillValue);
+        },
+      };
+      analysers.push(analyser);
+      return analyser as unknown as AnalyserNode;
+    };
+  }
+
+  const ctx = baseCtx as unknown as AudioContext;
   const buffer = { duration: 30 } as unknown as AudioBuffer;
 
   return {
     ctx,
+    destination,
     buffer,
     sources,
+    analysers,
     setTime(sec: number) {
       currentTime = sec;
     },
@@ -69,6 +137,21 @@ function createMockAudioEnv() {
     },
     setResumeFail(fail: boolean) {
       resumeShouldFail = fail;
+    },
+    setSampleFillValue(val: number) {
+      sampleFillValue = val;
+    },
+    deferResume() {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      resumeBlocker = { promise, resolve };
+      return () => {
+        const current = resumeBlocker;
+        resumeBlocker = null;
+        current?.resolve();
+      };
     },
   };
 }
@@ -187,5 +270,144 @@ describe('AudioTransport race conditions and segment scheduling', () => {
     expect(afterRetry.phase).toBe('playing');
     expect(afterRetry.audioResumeError).toBeNull();
     expect(afterRetry.consumedChallengeIds.has('cue-2')).toBe(false);
+  });
+
+  it('routes source -> analyser -> destination once, reuses analyser across segments, and samples only while playing', async () => {
+    const env = createMockAudioEnv({ sampleFillValue: 180 });
+    const transport = new AudioTransport({ createAudioContext: () => env.ctx });
+    transport.load(env.buffer, SAMPLE_CHALLENGES);
+
+    const bins = new Uint8Array(transport.getSpectrumBinCount());
+    expect(bins.length).toBe(TRANSPORT_SPECTRUM_BIN_COUNT);
+    expect(transport.readSpectrum(bins)).toBe(false);
+
+    await transport.start();
+    expect(env.analysers).toHaveLength(1);
+    expect(env.analysers[0].fftSize).toBe(TRANSPORT_ANALYSER_FFT_SIZE);
+    expect(env.analysers[0].connectedTo).toEqual([env.destination]);
+    expect(env.sources[0].connectedTo).toEqual([env.analysers[0]]);
+
+    // Playing: readSpectrum succeeds
+    expect(transport.readSpectrum(bins)).toBe(true);
+    expect(bins[0]).toBe(180);
+
+    // Reaching cut disconnects finished source and stops sampling
+    env.setTime(12.4);
+    env.sources[0].onended?.();
+    expect(env.sources[0].disconnectedCount).toBe(1);
+    expect(transport.readSpectrum(bins)).toBe(false);
+
+    // Reveal reuses the SAME analyser without adding another destination connection
+    await transport.revealAndContinue();
+    expect(env.analysers).toHaveLength(1);
+    expect(env.analysers[0].connectedTo).toEqual([env.destination]);
+    expect(env.sources[1].connectedTo).toEqual([env.analysers[0]]);
+    expect(transport.readSpectrum(bins)).toBe(true);
+
+    // Dispose disconnects both active source and analyser
+    transport.dispose();
+    expect(env.analysers[0].disconnectedCount).toBe(1);
+    expect(env.sources[1].disconnectedCount).toBe(1);
+    expect(transport.readSpectrum(bins)).toBe(false);
+  });
+
+  it('falls back cleanly to direct destination output when analyser is unavailable or throws', async () => {
+    for (const mode of ['missing', 'throws'] as const) {
+      const env = createMockAudioEnv({ analyserMode: mode });
+      const transport = new AudioTransport({ createAudioContext: () => env.ctx });
+      transport.load(env.buffer, SAMPLE_CHALLENGES);
+
+      await transport.start();
+      expect(env.sources).toHaveLength(1);
+      expect(env.sources[0].connectedTo).toEqual([env.destination]);
+      expect(transport.readSpectrum(new Uint8Array(TRANSPORT_SPECTRUM_BIN_COUNT))).toBe(false);
+    }
+  });
+
+  it('handles negative/positive adjusted cuts, cut at 0 ms, rapid start, and publishes revealed state during slow resume', async () => {
+    const env = createMockAudioEnv();
+    const transport = new AudioTransport({ createAudioContext: () => env.ctx });
+
+    // Cut at 0 ms enters guessing immediately on start without creating an audio source
+    const zeroCutChallenge: PlannedChallenge[] = [
+      {
+        id: 'cue-zero',
+        lineIndex: 0,
+        mode: 'whole-line',
+        cutAtMs: 0,
+        lineStartMs: 100,
+        lineEndMs: 3000,
+        hiddenWordRanges: [],
+        answerText: 'Opening line',
+        clueLineIndex: null,
+      },
+    ];
+    transport.load(env.buffer, zeroCutChallenge);
+    await transport.start();
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(0);
+    expect(env.sources).toHaveLength(0);
+
+    // Early (-100 ms -> 15400) and late (+100 ms -> 25100) adjusted cuts
+    const adjustedChallenges: PlannedChallenge[] = [
+      {
+        id: 'cue-early',
+        lineIndex: 1,
+        mode: 'whole-line',
+        cutAtMs: 15400,
+        lineStartMs: 15500,
+        lineEndMs: 25000,
+        hiddenWordRanges: [],
+        answerText: 'We hum the melody again and again',
+        clueLineIndex: 0,
+      },
+      {
+        id: 'cue-late',
+        lineIndex: 2,
+        mode: 'whole-line',
+        cutAtMs: 25100,
+        lineStartMs: 25000,
+        lineEndMs: 30000,
+        hiddenWordRanges: [],
+        answerText: 'Waiting for the chorus in the quiet room',
+        clueLineIndex: 1,
+      },
+    ];
+
+    // Rapid double start while context resume is pending starts only one source
+    env.setState('suspended');
+    const releaseStartResume = env.deferResume();
+    transport.load(env.buffer, adjustedChallenges);
+    const startA = transport.start();
+    const startB = transport.start();
+    releaseStartResume();
+    await Promise.all([startA, startB]);
+
+    expect(env.sources).toHaveLength(1);
+    expect(env.sources[0].startedAt?.offset).toBeCloseTo(0, 5);
+    expect(env.sources[0].startedAt?.duration).toBeCloseTo(15.4, 5);
+
+    // Reach early cut at 15400 ms
+    env.setTime(15.4);
+    env.sources[0].onended?.();
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(15400);
+
+    // Slow resume after reveal: revealed state must be published immediately before resume resolves
+    env.setState('suspended');
+    const releaseRevealResume = env.deferResume();
+    const revealPromise = transport.revealAndContinue();
+
+    const duringSlowResume = transport.getSnapshot();
+    expect(duringSlowResume.revealedChallengeIds.has('cue-early')).toBe(true);
+    expect(duringSlowResume.lastRevealedChallenge?.id).toBe('cue-early');
+    expect(duringSlowResume.currentTimeMs).toBe(15400);
+
+    releaseRevealResume();
+    await revealPromise;
+
+    expect(env.sources).toHaveLength(2);
+    expect(env.sources[1].startedAt?.offset).toBeCloseTo(15.4, 5);
+    expect(env.sources[1].startedAt?.duration).toBeCloseTo(9.7, 5); // 25.1 - 15.4
   });
 });
