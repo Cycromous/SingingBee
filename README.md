@@ -17,6 +17,8 @@ Paste a Spotify track link (used purely as a local lookup key) or pick the built
 ### Install & launch
 
 ```bash
+git clone https://github.com/Cycromous/SingingBee.git
+cd SingingBee
 npm install
 npm run dev
 ```
