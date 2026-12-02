@@ -1,7 +1,7 @@
 import { JsonLyricImportV1, LyricLine, WordTiming } from '../songs/types';
 import { extractWordSpans } from '../songs/wordTokens';
 
-export type LyricFormat = 'lrc' | 'json';
+export type LyricFormat = 'lrc' | 'srt' | 'json';
 
 export type LyricParseResult =
   | {
@@ -25,6 +25,18 @@ export const LRC_FORMAT_EXAMPLE = `[ti:Evening Rain]
 [00:06.00]Softly the rain taps on the window pane
 [00:15.50]We hum the melody again and again
 [00:25.00]Waiting for the chorus in the quiet room`;
+
+export const SRT_FORMAT_EXAMPLE = `1
+00:00:06,000 --> 00:00:15,500
+Softly the rain taps on the window pane
+
+2
+00:00:15,500 --> 00:00:25,000
+We hum the melody again and again
+
+3
+00:00:25,000 --> 00:00:31,500
+Waiting for the chorus in the quiet room`;
 
 export const JSON_FORMAT_EXAMPLE = `{
   "version": 1,
@@ -50,12 +62,23 @@ const RECOGNIZED_LRC_METADATA = new Set([
   'al',
   'au',
   'by',
+  'la',
+  'lang',
+  'language',
   'length',
   're',
   've',
   'lr',
   'tool',
   'id',
+  'encoding',
+  'co',
+  'ly',
+  'mu',
+  'tr',
+  'key',
+  'bpm',
+  'genre',
   '#',
 ]);
 
@@ -63,6 +86,10 @@ const OFFSET_TAG_REGEX = /^\[offset\s*:\s*([+-]?\d+)\s*\]$/i;
 const METADATA_TAG_REGEX = /^\[([a-zA-Z#]+)\s*:(.*)\]$/;
 const TIME_TAG_EXTRACT_REGEX = /\[([^\]]+)\]/g;
 const VALID_TIME_CONTENT_REGEX = /^(\d{1,3}):([0-5]\d)(?:\.(\d{2,3}))?$/;
+const SRT_ARROW_DETECT_REGEX = /^\s*\d{1,2}:\d{2}:\d{2}[,.]\d{3}\s*-->/m;
+const SRT_TIMING_LINE_REGEX =
+  /^(\d{1,2}):([0-5]\d):([0-5]\d)[,.](\d{3})\s*-->\s*(\d{1,2}):([0-5]\d):([0-5]\d)[,.](\d{3})(?:\s+.*)?$/;
+const SRT_INLINE_TAG_REGEX = /<\/?(?:i|b|u|s|font|c)(?:\s[^>]*)?>|\{\\[^}]+\}/gi;
 
 function parseTimeTagContent(content: string): number | null {
   const match = VALID_TIME_CONTENT_REGEX.exec(content.trim());
@@ -453,9 +480,144 @@ export function parseJsonLyrics(rawText: string, durationMs: number): LyricParse
   };
 }
 
+function srtTimePartsToMs(hours: string, minutes: string, seconds: string, ms: string): number {
+  return ((Number(hours) * 60 + Number(minutes)) * 60 + Number(seconds)) * 1000 + Number(ms);
+}
+
+export function parseSrtLyrics(rawText: string, durationMs: number): LyricParseResult {
+  const normalizedText = rawText.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  const rawLines = normalizedText.split('\n');
+
+  interface RawSrtCue {
+    startMs: number;
+    endMs: number;
+    text: string;
+    sourceLine: number;
+  }
+
+  const rawCues: RawSrtCue[] = [];
+  let i = 0;
+
+  while (i < rawLines.length) {
+    // Skip blank separator lines
+    while (i < rawLines.length && rawLines[i].trim() === '') {
+      i += 1;
+    }
+    if (i >= rawLines.length) break;
+
+    const blockLines: Array<{ text: string; lineNumber: number }> = [];
+    while (i < rawLines.length && rawLines[i].trim() !== '') {
+      blockLines.push({ text: rawLines[i].trim(), lineNumber: i + 1 });
+      i += 1;
+    }
+
+    let timingLineIndex = -1;
+    if (blockLines[0].text.includes('-->')) {
+      timingLineIndex = 0;
+    } else if (/^\d+$/.test(blockLines[0].text)) {
+      if (blockLines.length < 2) {
+        return {
+          ok: false,
+          lineNumber: blockLines[0].lineNumber,
+          error: `Line ${blockLines[0].lineNumber}: Expected SRT timestamp line (HH:MM:SS,mmm --> HH:MM:SS,mmm) after cue number "${blockLines[0].text}".`,
+        };
+      }
+      timingLineIndex = 1;
+    } else {
+      return {
+        ok: false,
+        lineNumber: blockLines[0].lineNumber,
+        error: `Line ${blockLines[0].lineNumber}: Expected SRT cue number or timestamp line (HH:MM:SS,mmm --> HH:MM:SS,mmm).`,
+      };
+    }
+
+    const timingLine = blockLines[timingLineIndex];
+    const match = SRT_TIMING_LINE_REGEX.exec(timingLine.text);
+    if (!match) {
+      return {
+        ok: false,
+        lineNumber: timingLine.lineNumber,
+        error: `Line ${timingLine.lineNumber}: Malformed SRT timestamp "${timingLine.text}". Expected HH:MM:SS,mmm --> HH:MM:SS,mmm.`,
+      };
+    }
+
+    const startMs = srtTimePartsToMs(match[1], match[2], match[3], match[4]);
+    const endMs = srtTimePartsToMs(match[5], match[6], match[7], match[8]);
+
+    if (endMs <= startMs) {
+      return {
+        ok: false,
+        lineNumber: timingLine.lineNumber,
+        error: `Line ${timingLine.lineNumber}: End timestamp must be strictly greater than start timestamp.`,
+      };
+    }
+
+    const textParts = blockLines
+      .slice(timingLineIndex + 1)
+      .map((entry) => entry.text.replace(SRT_INLINE_TAG_REGEX, '').trim())
+      .filter((part) => part.length > 0);
+
+    if (textParts.length === 0) {
+      // Ignore blank subtitle cues
+      continue;
+    }
+
+    rawCues.push({
+      startMs,
+      endMs,
+      text: textParts.join(' '),
+      sourceLine: timingLine.lineNumber,
+    });
+  }
+
+  if (rawCues.length === 0) {
+    return {
+      ok: false,
+      showFormatExamples: true,
+      error:
+        'No timed lyric lines were found. Provide SRT cue blocks (HH:MM:SS,mmm --> HH:MM:SS,mmm), LRC timestamps ([mm:ss.xx]), or the v1 JSON format.',
+    };
+  }
+
+  rawCues.sort((a, b) => a.startMs - b.startMs || a.sourceLine - b.sourceLine);
+
+  for (let idx = 0; idx < rawCues.length; idx += 1) {
+    const curr = rawCues[idx];
+    if (curr.startMs >= durationMs) {
+      return {
+        ok: false,
+        lineNumber: curr.sourceLine,
+        error: `Line ${curr.sourceLine}: Timestamp ${formatMsForError(curr.startMs)} is at or beyond the audio duration (${formatMsForError(durationMs)}).`,
+      };
+    }
+    if (idx > 0 && rawCues[idx - 1].startMs === curr.startMs) {
+      return {
+        ok: false,
+        lineNumber: curr.sourceLine,
+        error: `Line ${curr.sourceLine}: Conflicting simultaneous lyric at ${formatMsForError(curr.startMs)} (same start time as line ${rawCues[idx - 1].sourceLine}).`,
+      };
+    }
+  }
+
+  const lines: LyricLine[] = rawCues.map((cue, idx) => {
+    const maxEnd = idx + 1 < rawCues.length ? rawCues[idx + 1].startMs : durationMs;
+    return {
+      startMs: cue.startMs,
+      endMs: Math.min(cue.endMs, maxEnd),
+      text: cue.text,
+    };
+  });
+
+  return {
+    ok: true,
+    format: 'srt',
+    lines,
+  };
+}
+
 /**
- * Auto-detects JSON vs LRC lyrics and validates against the decoded audio duration.
- * Plain text without timestamps receives an actionable error with examples of both formats.
+ * Auto-detects JSON, SRT, or LRC lyrics and validates against the decoded audio duration.
+ * Plain text without timestamps receives an actionable error with examples of the supported formats.
  */
 export function parseTimedLyrics(
   rawText: string,
@@ -467,16 +629,17 @@ export function parseTimedLyrics(
     return {
       ok: false,
       showFormatExamples: true,
-      error: 'Lyrics are empty. Upload or paste timed LRC or v1 JSON lyrics.',
+      error: 'Lyrics are empty. Upload or paste timed LRC, SRT, or v1 JSON lyrics.',
     };
   }
 
   const lowerName = fileNameHint?.toLowerCase() ?? '';
-  if (lowerName.endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    // Distinguish JSON array vs LRC starting with [mm:ss] or [ti:...]
-    if (lowerName.endsWith('.json') || trimmed.startsWith('{')) {
-      return parseJsonLyrics(rawText, durationMs);
-    }
+  if (lowerName.endsWith('.json') || trimmed.startsWith('{')) {
+    return parseJsonLyrics(rawText, durationMs);
+  }
+
+  if (lowerName.endsWith('.srt') || SRT_ARROW_DETECT_REGEX.test(trimmed)) {
+    return parseSrtLyrics(rawText, durationMs);
   }
 
   // Check whether there are any bracket tags at all
@@ -486,7 +649,7 @@ export function parseTimedLyrics(
       ok: false,
       showFormatExamples: true,
       error:
-        'Plain text lyrics without timestamps are not supported because the game needs exact timing to cut before the hidden words. Use line-timed LRC or word-timed JSON (see examples below).',
+        'Plain text lyrics without timestamps are not supported because the game needs exact timing to cut before the hidden words. Use line-timed LRC, SRT, or word-timed JSON (see examples below).',
     };
   }
 

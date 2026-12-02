@@ -1,0 +1,315 @@
+{
+  "roundingCases": [
+    { "seconds": 0, "expectedMs": 0 },
+    { "seconds": 0.0004, "expectedMs": 0 },
+    { "seconds": 0.0005, "expectedMs": 1 },
+    { "seconds": 1.2345, "expectedMs": 1235 },
+    { "seconds": 59.9994, "expectedMs": 59999 },
+    { "seconds": 59.9995, "expectedMs": 60000 },
+    { "seconds": 11.4, "expectedMs": 11400 }
+  ],
+  "conversionCases": [
+    {
+      "name": "golden-filipino-emoji-punctuation",
+      "durationMs": 15000,
+      "lines": [
+        {
+          "text": "🎵 Sa pag-ibig, ako’y aawit!",
+          "segmentStartSec": 6.0,
+          "segmentEndSec": 8.5,
+          "observations": [
+            { "text": "🎵", "startSec": 5.95, "endSec": 6.0 },
+            { "text": "Sa", "startSec": 6.0, "endSec": 6.25 },
+            { "text": "pag", "startSec": 6.3, "endSec": 6.55 },
+            { "text": "-ibig,", "startSec": 6.55, "endSec": 6.95 },
+            { "text": "ako", "startSec": 7.0, "endSec": 7.3 },
+            { "text": "'y", "startSec": 7.3, "endSec": 7.55 },
+            { "text": "aawit", "startSec": 7.6, "endSec": 8.45 },
+            { "text": "!", "startSec": 8.45, "endSec": 8.5 }
+          ]
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "warningsCount": 0,
+        "document": {
+          "version": 1,
+          "lines": [
+            {
+              "startMs": 6000,
+              "endMs": 8500,
+              "text": "🎵 Sa pag-ibig, ako’y aawit!",
+              "words": [
+                { "from": 3, "to": 5, "startMs": 6000 },
+                { "from": 6, "to": 14, "startMs": 6300 },
+                { "from": 16, "to": 21, "startMs": 7000 },
+                { "from": 22, "to": 27, "startMs": 7600 }
+              ]
+            }
+          ]
+        },
+        "expectedWordSlices": ["Sa", "pag-ibig", "ako’y", "aawit"],
+        "expectedLrc": "[00:06.000]🎵 Sa pag-ibig, ako’y aawit!"
+      }
+    },
+    {
+      "name": "numbers-accents-decomposed-and-repeated-words-and-choruses",
+      "durationMs": 40000,
+      "lines": [
+        {
+          "text": "Café 24/7, again and again!",
+          "segmentStartSec": 5.0,
+          "segmentEndSec": 9.2,
+          "observations": [
+            { "text": "cafe\u0301", "startSec": 5.0, "endSec": 5.6 },
+            { "text": "24", "startSec": 5.7, "endSec": 6.0 },
+            { "text": "/", "startSec": 6.0, "endSec": 6.05 },
+            { "text": "7,", "startSec": 6.1, "endSec": 6.5 },
+            { "text": "again", "startSec": 6.8, "endSec": 7.4 },
+            { "text": "and", "startSec": 7.5, "endSec": 7.8 },
+            { "text": "again!", "startSec": 8.0, "endSec": 9.0 }
+          ]
+        },
+        {
+          "text": "Sing it loud",
+          "segmentStartSec": 12.0,
+          "segmentEndSec": 14.5,
+          "observations": [
+            { "text": "Sing", "startSec": 12.0, "endSec": 12.6 },
+            { "text": "it", "startSec": 12.7, "endSec": 13.0 },
+            { "text": "loud", "startSec": 13.2, "endSec": 14.5 }
+          ]
+        },
+        {
+          "text": "Sing it loud",
+          "segmentStartSec": 25.0,
+          "segmentEndSec": 27.5,
+          "observations": [
+            { "text": "Sing", "startSec": 25.0, "endSec": 25.6 },
+            { "text": "it", "startSec": 25.7, "endSec": 26.0 },
+            { "text": "loud", "startSec": 26.2, "endSec": 27.5 }
+          ]
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "warningsCount": 0,
+        "document": {
+          "version": 1,
+          "lines": [
+            {
+              "startMs": 5000,
+              "endMs": 9200,
+              "text": "Café 24/7, again and again!",
+              "words": [
+                { "from": 0, "to": 4, "startMs": 5000 },
+                { "from": 5, "to": 7, "startMs": 5700 },
+                { "from": 8, "to": 9, "startMs": 6100 },
+                { "from": 11, "to": 16, "startMs": 6800 },
+                { "from": 17, "to": 20, "startMs": 7500 },
+                { "from": 21, "to": 26, "startMs": 8000 }
+              ]
+            },
+            {
+              "startMs": 12000,
+              "endMs": 14500,
+              "text": "Sing it loud",
+              "words": [
+                { "from": 0, "to": 4, "startMs": 12000 },
+                { "from": 5, "to": 7, "startMs": 12700 },
+                { "from": 8, "to": 12, "startMs": 13200 }
+              ]
+            },
+            {
+              "startMs": 25000,
+              "endMs": 27500,
+              "text": "Sing it loud",
+              "words": [
+                { "from": 0, "to": 4, "startMs": 25000 },
+                { "from": 5, "to": 7, "startMs": 25700 },
+                { "from": 8, "to": 12, "startMs": 26200 }
+              ]
+            }
+          ]
+        },
+        "expectedLrc": "[00:05.000]Café 24/7, again and again!\n[00:12.000]Sing it loud\n[00:25.000]Sing it loud"
+      }
+    },
+    {
+      "name": "fallback-to-line-only-on-duplicate-rounded-start-or-merged-observation",
+      "durationMs": 25000,
+      "lines": [
+        {
+          "text": "Two words merged",
+          "segmentStartSec": 4.0,
+          "segmentEndSec": 6.5,
+          "observations": [
+            { "text": "Two words", "startSec": 4.0, "endSec": 5.0 },
+            { "text": "merged", "startSec": 5.2, "endSec": 6.5 }
+          ]
+        },
+        {
+          "text": "Same start time",
+          "segmentStartSec": 8.0,
+          "segmentEndSec": 10.5,
+          "observations": [
+            { "text": "Same", "startSec": 8.0, "endSec": 8.5 },
+            { "text": "start", "startSec": 8.0004, "endSec": 9.0 },
+            { "text": "time", "startSec": 9.2, "endSec": 10.5 }
+          ]
+        },
+        {
+          "text": "Null final end",
+          "segmentStartSec": 12.0,
+          "segmentEndSec": 14.2,
+          "observations": [
+            { "text": "Null", "startSec": 12.0, "endSec": 12.5 },
+            { "text": "final", "startSec": 12.6, "endSec": 13.2 },
+            { "text": "end", "startSec": 13.4, "endSec": null }
+          ]
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "warningsCount": 2,
+        "document": {
+          "version": 1,
+          "lines": [
+            {
+              "startMs": 4000,
+              "endMs": 6500,
+              "text": "Two words merged"
+            },
+            {
+              "startMs": 8000,
+              "endMs": 10500,
+              "text": "Same start time"
+            },
+            {
+              "startMs": 12000,
+              "endMs": 14200,
+              "text": "Null final end",
+              "words": [
+                { "from": 0, "to": 4, "startMs": 12000 },
+                { "from": 5, "to": 10, "startMs": 12600 },
+                { "from": 11, "to": 14, "startMs": 13400 }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "overlap-cap-terminal-cap-and-leading-bracket-lrc",
+      "durationMs": 65000,
+      "lines": [
+        {
+          "text": "[Chorus] Hold on tight",
+          "segmentStartSec": 59.9996,
+          "segmentEndSec": 62.5,
+          "observations": [
+            { "text": "[Chorus]", "startSec": 60.0, "endSec": 60.5 },
+            { "text": "Hold", "startSec": 60.6, "endSec": 61.0 },
+            { "text": "on", "startSec": 61.1, "endSec": 61.5 },
+            { "text": "tight", "startSec": 61.6, "endSec": 62.5 }
+          ]
+        },
+        {
+          "text": "Final note",
+          "segmentStartSec": 62.0,
+          "segmentEndSec": 65.4,
+          "observations": [
+            { "text": "Final", "startSec": 62.0, "endSec": 63.0 },
+            { "text": "note", "startSec": 63.5, "endSec": 65.4 }
+          ]
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "warningsCount": 0,
+        "document": {
+          "version": 1,
+          "lines": [
+            {
+              "startMs": 60000,
+              "endMs": 62000,
+              "text": "[Chorus] Hold on tight",
+              "words": [
+                { "from": 1, "to": 7, "startMs": 60000 },
+                { "from": 9, "to": 13, "startMs": 60600 },
+                { "from": 14, "to": 16, "startMs": 61100 },
+                { "from": 17, "to": 22, "startMs": 61600 }
+              ]
+            },
+            {
+              "startMs": 62000,
+              "endMs": 65000,
+              "text": "Final note",
+              "words": [
+                { "from": 0, "to": 5, "startMs": 62000 },
+                { "from": 6, "to": 10, "startMs": 63500 }
+              ]
+            }
+          ]
+        },
+        "expectedLrc": "[01:00.000] [Chorus] Hold on tight\n[01:02.000]Final note"
+      }
+    },
+    {
+      "name": "decomposed-display-text-keeps-original-offsets",
+      "durationMs": 15000,
+      "lines": [{
+        "text": "Cafe\u0301 2 fois",
+        "observations": [
+          { "text": "Café", "startSec": 6.0, "endSec": 6.3 },
+          { "text": "2", "startSec": 6.5, "endSec": 7.0 },
+          { "text": "fois.", "startSec": 7.2, "endSec": 8.0 }
+        ]
+      }],
+      "expected": {
+        "ok": true,
+        "warningsCount": 0,
+        "document": {
+          "version": 1,
+          "lines": [{
+            "startMs": 6000,
+            "endMs": 8000,
+            "text": "Cafe\u0301 2 fois",
+            "words": [
+              { "from": 0, "to": 4, "startMs": 6000 },
+              { "from": 6, "to": 7, "startMs": 6500 },
+              { "from": 8, "to": 12, "startMs": 7200 }
+            ]
+          }]
+        },
+        "expectedWordSlices": ["Cafe", "2", "fois"],
+        "expectedLrc": "[00:06.000]Cafe\u0301 2 fois"
+      }
+    },
+    {
+      "name": "empty-result-error",
+      "durationMs": 10000,
+      "lines": [],
+      "expected": {
+        "ok": false,
+        "errorCode": "empty-result"
+      }
+    },
+    {
+      "name": "missing-line-timing-error",
+      "durationMs": 10000,
+      "lines": [
+        {
+          "text": "Unaligned line",
+          "segmentStartSec": null,
+          "segmentEndSec": null,
+          "observations": []
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "errorCode": "invalid-line-timing"
+      }
+    }
+  ]
+}

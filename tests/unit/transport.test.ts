@@ -410,4 +410,222 @@ describe('AudioTransport race conditions and segment scheduling', () => {
     expect(env.sources[1].startedAt?.offset).toBeCloseTo(15.4, 5);
     expect(env.sources[1].startedAt?.duration).toBeCloseTo(9.7, 5); // 25.1 - 15.4
   });
+
+  it('holds indefinitely at each cut even as audio clock advances past later cues, including two close stops on the same line and the outro', async () => {
+    const env = createMockAudioEnv();
+    const transport = new AudioTransport({ createAudioContext: () => env.ctx });
+
+    // Two close stops on line 1 (11.4s and 12.8s) + a later chorus occurrence (21.5s)
+    const multiLineChallenges: PlannedChallenge[] = [
+      {
+        id: 'cue-1-line-1-at-11400',
+        lineIndex: 1,
+        mode: 'word-span',
+        cutAtMs: 11400,
+        lineStartMs: 11000,
+        lineEndMs: 13800,
+        hiddenWordRanges: [{ from: 3, to: 8 }],
+        answerText: 'umaga',
+        clueLineIndex: 0,
+      },
+      {
+        id: 'cue-2-line-1-at-12800',
+        lineIndex: 1,
+        mode: 'word-span',
+        cutAtMs: 12800,
+        lineStartMs: 11000,
+        lineEndMs: 13800,
+        hiddenWordRanges: [
+          { from: 15, to: 17 },
+          { from: 18, to: 23 },
+        ],
+        answerText: 'ay aawit',
+        clueLineIndex: 0,
+      },
+      {
+        id: 'cue-3-line-2-at-21500',
+        lineIndex: 2,
+        mode: 'whole-line',
+        cutAtMs: 21500,
+        lineStartMs: 21500,
+        lineEndMs: 24900,
+        hiddenWordRanges: [],
+        answerText: 'Repeated chorus',
+        clueLineIndex: 1,
+      },
+    ];
+
+    transport.load(env.buffer, multiLineChallenges);
+    await transport.start();
+    expect(env.sources).toHaveLength(1);
+    expect(env.sources[0].startedAt?.offset).toBeCloseTo(0, 5);
+    expect(env.sources[0].startedAt?.duration).toBeCloseTo(11.4, 5);
+
+    // Reach stop 1 (11.4s)
+    env.setTime(11.4);
+    env.sources[0].onended?.();
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(11400);
+
+    // Advance controllable audio clock well beyond stop 2 and stop 3 (e.g. +120s)
+    env.setTime(131.4);
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(11400);
+    expect(env.sources).toHaveLength(1);
+    expect(transport.getSnapshot().consumedChallengeIds.size).toBe(0);
+    expect(transport.getSnapshot().activeChallenge?.id).toBe('cue-1-line-1-at-11400');
+
+    // Reveal 1 -> schedules exactly one segment from 11.4s to 12.8s (1.4s)
+    await transport.revealAndContinue();
+    expect(env.sources).toHaveLength(2);
+    expect(env.sources[1].startedAt?.offset).toBeCloseTo(11.4, 5);
+    expect(env.sources[1].startedAt?.duration).toBeCloseTo(1.4, 5);
+    expect(transport.getSnapshot().revealedChallengeIds.has('cue-1-line-1-at-11400')).toBe(true);
+    expect(transport.getSnapshot().revealedChallengeIds.has('cue-2-line-1-at-12800')).toBe(false);
+
+    // Reach stop 2 (12.8s)
+    env.setTime(132.8);
+    env.sources[1].onended?.();
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(12800);
+    expect(transport.getSnapshot().activeChallenge?.id).toBe('cue-2-line-1-at-12800');
+
+    // Wait indefinitely again (advance clock to 250s)
+    env.setTime(250);
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(12800);
+    expect(env.sources).toHaveLength(2);
+    expect(transport.getSnapshot().consumedChallengeIds.has('cue-3-line-2-at-21500')).toBe(false);
+
+    // Reveal 2 -> schedules [12.8, 21.5) (8.7s)
+    await transport.revealAndContinue();
+    expect(env.sources).toHaveLength(3);
+    expect(env.sources[2].startedAt?.offset).toBeCloseTo(12.8, 5);
+    expect(env.sources[2].startedAt?.duration).toBeCloseTo(8.7, 5);
+
+    // Reach stop 3 (21.5s) -> reveal -> plays to outro (30.0s -> 8.5s)
+    env.setTime(258.7);
+    env.sources[2].onended?.();
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(21500);
+
+    await transport.revealAndContinue();
+    expect(env.sources).toHaveLength(4);
+    expect(env.sources[3].startedAt?.offset).toBeCloseTo(21.5, 5);
+    expect(env.sources[3].startedAt?.duration).toBeCloseTo(8.5, 5);
+
+    env.setTime(267.2);
+    env.sources[3].onended?.();
+    expect(transport.getSnapshot().phase).toBe('finished');
+  });
+
+  it('keeps a multi-line passage as a single transport stop, holds while guessing past internal line boundaries, and plays through on one reveal', async () => {
+    const env = createMockAudioEnv();
+    const longBuffer = { duration: 38 } as unknown as AudioBuffer;
+    const transport = new AudioTransport({ createAudioContext: () => env.ctx });
+
+    // Multi-line passage: line 1 "ay" (12.8s) through line 2 "ako’y" (crosses 21.5s line boundary)
+    // Plus independent final stop on line 3 "kanta" at 35.2s
+    const passageAndTail: PlannedChallenge[] = [
+      {
+        id: 'cue-1-line-1-at-12800',
+        lineIndex: 1,
+        mode: 'word-span',
+        cutAtMs: 12800,
+        lineStartMs: 11000,
+        lineEndMs: 13800,
+        hiddenWordRanges: [
+          { from: 15, to: 17 },
+          { from: 18, to: 23 },
+        ],
+        lineMasks: [
+          {
+            lineIndex: 1,
+            mode: 'word-span',
+            hiddenWordRanges: [
+              { from: 15, to: 17 },
+              { from: 18, to: 23 },
+            ],
+          },
+          {
+            lineIndex: 2,
+            mode: 'word-span',
+            hiddenWordRanges: [
+              { from: 0, to: 2 },
+              { from: 3, to: 11 },
+              { from: 13, to: 18 },
+            ],
+          },
+        ],
+        answerText: 'ay aawit\nSa pag-ibig, ako’y',
+        clueLineIndex: 0,
+      },
+      {
+        id: 'cue-2-line-3-at-35200',
+        lineIndex: 3,
+        mode: 'word-span',
+        cutAtMs: 35200,
+        lineStartMs: 32500,
+        lineEndMs: 35800,
+        hiddenWordRanges: [{ from: 30, to: 35 }],
+        lineMasks: [
+          {
+            lineIndex: 3,
+            mode: 'word-span',
+            hiddenWordRanges: [{ from: 30, to: 35 }],
+          },
+        ],
+        answerText: 'kanta',
+        clueLineIndex: 2,
+      },
+    ];
+
+    transport.load(longBuffer, passageAndTail);
+    await transport.start();
+
+    expect(env.sources).toHaveLength(1);
+    expect(env.sources[0].startedAt?.offset).toBeCloseTo(0, 5);
+    expect(env.sources[0].startedAt?.duration).toBeCloseTo(12.8, 5);
+
+    // Reach passage cut at 12.8s
+    env.setTime(12.8);
+    env.sources[0].onended?.();
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(12800);
+    expect(transport.getSnapshot().activeChallenge?.id).toBe('cue-1-line-1-at-12800');
+
+    // Advance controllable clock past the entire passage (21.5s, 24.9s, and even 36s) while guessing
+    env.setTime(45.0);
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(12800);
+    expect(env.sources).toHaveLength(1);
+    expect(transport.getSnapshot().consumedChallengeIds.size).toBe(0);
+    expect(transport.getSnapshot().revealedChallengeIds.size).toBe(0);
+
+    // Single reveal schedules continuous playback from 12.8s straight to 35.2s (22.4s),
+    // crossing the 21.5s line boundary without any extra stop
+    await transport.revealAndContinue();
+    expect(env.sources).toHaveLength(2);
+    expect(env.sources[1].startedAt?.offset).toBeCloseTo(12.8, 5);
+    expect(env.sources[1].startedAt?.duration).toBeCloseTo(22.4, 5);
+    expect(transport.getSnapshot().revealedChallengeIds.has('cue-1-line-1-at-12800')).toBe(true);
+    expect(transport.getSnapshot().consumedChallengeIds.has('cue-2-line-3-at-35200')).toBe(false);
+
+    // Reach final stop at 35.2s
+    env.setTime(67.4);
+    env.sources[1].onended?.();
+    expect(transport.getSnapshot().phase).toBe('guessing');
+    expect(transport.getSnapshot().currentTimeMs).toBe(35200);
+    expect(transport.getSnapshot().activeChallenge?.id).toBe('cue-2-line-3-at-35200');
+
+    // Reveal final stop -> plays to 38.0s outro (2.8s)
+    await transport.revealAndContinue();
+    expect(env.sources).toHaveLength(3);
+    expect(env.sources[2].startedAt?.offset).toBeCloseTo(35.2, 5);
+    expect(env.sources[2].startedAt?.duration).toBeCloseTo(2.8, 5);
+
+    env.setTime(70.2);
+    env.sources[2].onended?.();
+    expect(transport.getSnapshot().phase).toBe('finished');
+  });
 });

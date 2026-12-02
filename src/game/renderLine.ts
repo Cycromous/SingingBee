@@ -1,5 +1,5 @@
 import { LyricLine } from '../songs/types';
-import { PlannedChallenge } from './planner';
+import { ChallengeMode, PlannedChallenge } from './planner';
 
 export interface RenderedSegment {
   kind: 'text' | 'blank' | 'revealed';
@@ -9,22 +9,65 @@ export interface RenderedSegment {
   ariaLabel?: string;
 }
 
+export interface OwnedLineMask {
+  readonly challengeId: string;
+  readonly mode: ChallengeMode;
+  readonly hiddenWordRanges: ReadonlyArray<{ readonly from: number; readonly to: number }>;
+}
+
 /**
- * Slices line.text using exact UTF-16 offsets so punctuation, accents, and spacing
- * are always preserved verbatim. When masked (revealed === false), answer text
- * is NEVER included anywhere in the returned segments.
+ * Indexes every planned challenge under each lineIndex covered by its masks.
+ * Supports single-line challenges (legacy or range) and multi-line passages.
  */
-export function buildLineSegments(
+export function indexLineMasksByLineIndex(
+  challenges: ReadonlyArray<PlannedChallenge>,
+): Map<number, OwnedLineMask[]> {
+  const map = new Map<number, OwnedLineMask[]>();
+  for (const challenge of challenges) {
+    const masks =
+      challenge.lineMasks && challenge.lineMasks.length > 0
+        ? challenge.lineMasks
+        : [
+            {
+              lineIndex: challenge.lineIndex,
+              mode: challenge.mode,
+              hiddenWordRanges: challenge.hiddenWordRanges,
+            },
+          ];
+    for (const mask of masks) {
+      const list = map.get(mask.lineIndex) ?? [];
+      list.push({
+        challengeId: challenge.id,
+        mode: mask.mode,
+        hiddenWordRanges: mask.hiddenWordRanges,
+      });
+      map.set(mask.lineIndex, list);
+    }
+  }
+  return map;
+}
+
+/**
+ * Slices line.text once using exact UTF-16 offsets across one or more owned masks
+ * on the same occurrence so punctuation, accents, and spacing are always preserved
+ * verbatim. For any unrevealed mask, answer text is NEVER included anywhere
+ * in the returned segments or their accessible labels.
+ */
+export function buildLineSegmentsFromMasks(
   line: LyricLine,
-  challenge: PlannedChallenge | undefined,
-  isRevealed: boolean,
+  masks: ReadonlyArray<OwnedLineMask> | undefined,
+  revealedState: boolean | ReadonlySet<string>,
 ): RenderedSegment[] {
-  if (!challenge) {
+  if (!masks || masks.length === 0) {
     return [{ kind: 'text', text: line.text }];
   }
 
-  if (challenge.mode === 'whole-line') {
-    if (isRevealed) {
+  const isMaskRevealed = (mask: OwnedLineMask): boolean =>
+    typeof revealedState === 'boolean' ? revealedState : revealedState.has(mask.challengeId);
+
+  const wholeLineMask = masks.find((m) => m.mode === 'whole-line');
+  if (wholeLineMask) {
+    if (isMaskRevealed(wholeLineMask)) {
       return [{ kind: 'revealed', text: line.text }];
     }
     return [
@@ -36,18 +79,28 @@ export function buildLineSegments(
     ];
   }
 
-  // word-span mode: slice exact UTF-16 ranges from line.text
+  // word-span mode (one or more disjoint masks on this occurrence):
+  // collect all ranges tagged with their owning challenge reveal state and slice once.
+  const taggedRanges: Array<{ from: number; to: number; isRevealed: boolean }> = [];
+  for (const mask of masks) {
+    const revealed = isMaskRevealed(mask);
+    for (const range of mask.hiddenWordRanges) {
+      taggedRanges.push({ from: range.from, to: range.to, isRevealed: revealed });
+    }
+  }
+  taggedRanges.sort((a, b) => a.from - b.from || a.to - b.to);
+
   const segments: RenderedSegment[] = [];
   let cursor = 0;
 
-  for (const range of challenge.hiddenWordRanges) {
+  for (const range of taggedRanges) {
     if (range.from > cursor) {
       segments.push({
         kind: 'text',
         text: line.text.slice(cursor, range.from),
       });
     }
-    if (isRevealed) {
+    if (range.isRevealed) {
       segments.push({
         kind: 'revealed',
         text: line.text.slice(range.from, range.to),
@@ -73,14 +126,55 @@ export function buildLineSegments(
 }
 
 /**
- * Plain-text helper for testing and verification.
+ * Slices line.text once using exact UTF-16 offsets across one or more single-line
+ * challenges on the same occurrence. Retained for existing callers.
+ */
+export function buildLineSegments(
+  line: LyricLine,
+  challengeOrList: PlannedChallenge | ReadonlyArray<PlannedChallenge> | undefined,
+  revealedState: boolean | ReadonlySet<string>,
+): RenderedSegment[] {
+  const challenges: ReadonlyArray<PlannedChallenge> = !challengeOrList
+    ? []
+    : Array.isArray(challengeOrList)
+      ? challengeOrList
+      : [challengeOrList];
+
+  if (challenges.length === 0) {
+    return [{ kind: 'text', text: line.text }];
+  }
+
+  const masks: OwnedLineMask[] = challenges.map((c) => ({
+    challengeId: c.id,
+    mode: c.mode,
+    hiddenWordRanges: c.hiddenWordRanges,
+  }));
+
+  return buildLineSegmentsFromMasks(line, masks, revealedState);
+}
+
+/**
+ * Plain-text helper for testing and verification (single-line contract).
  */
 export function renderLineToPlainText(
   line: LyricLine,
-  challenge: PlannedChallenge | undefined,
-  isRevealed: boolean,
+  challengeOrList: PlannedChallenge | ReadonlyArray<PlannedChallenge> | undefined,
+  revealedState: boolean | ReadonlySet<string>,
 ): string {
-  return buildLineSegments(line, challenge, isRevealed)
+  return buildLineSegments(line, challengeOrList, revealedState)
+    .map((s) => s.text)
+    .join('');
+}
+
+/**
+ * Plain-text helper for testing and verification (multi-line mask contract).
+ */
+export function renderLineMasksToPlainText(
+  line: LyricLine,
+  masks: ReadonlyArray<OwnedLineMask> | undefined,
+  revealedState: boolean | ReadonlySet<string>,
+): string {
+  return buildLineSegmentsFromMasks(line, masks, revealedState)
     .map((s) => s.text)
     .join('');
 }

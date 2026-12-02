@@ -9,17 +9,18 @@ import { parseSpotifyTrackUrl } from '../library/spotifyUrl';
 import {
   JSON_FORMAT_EXAMPLE,
   LRC_FORMAT_EXAMPLE,
+  SRT_FORMAT_EXAMPLE,
   parseTimedLyrics,
 } from '../library/lyricParsers';
 import { validateAndDecodeAudioFile } from '../library/audioValidation';
 import { saveSongRecord, StorageError } from '../library/storage';
-import { formatDurationMs, formatTimestampMs, formatTimingQualityLabel } from './formatTime';
+import { formatDurationMs, formatTimestampMillis, formatTimestampMs, formatTimingQualityLabel } from './formatTime';
+import { transcribeRecording, type AlignmentDraft, type AlignmentProgress } from '../alignment/browserClient';
+import { AlignmentPanel } from './AlignmentPanel';
 
 export interface ImportPrefill {
   spotifyUrl?: string;
-  spotifyTrackId?: string;
   replaceSongId?: string;
-  fromLookupMiss?: boolean;
 }
 
 export interface ImportSongScreenProps {
@@ -42,9 +43,26 @@ export const ImportSongScreen: React.FC<ImportSongScreenProps> = ({
   const [durationMs, setDurationMs] = useState<number | null>(null);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [isDecodingAudio, setIsDecodingAudio] = useState(false);
+  const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
 
   const [lyricText, setLyricText] = useState('');
   const [lyricFileName, setLyricFileName] = useState<string | undefined>(undefined);
+  const [sourceMode, setSourceMode] = useState<'auto' | 'editing' | 'readable'>('auto');
+  const [lyricReadError, setLyricReadError] = useState<string | null>(null);
+  const [draft, setDraft] = useState<AlignmentDraft | null>(null);
+  const [alignmentProgress, setAlignmentProgress] = useState<AlignmentProgress | null>(null);
+  const [alignmentError, setAlignmentError] = useState<string | null>(null);
+  const audioRequest = useRef(0);
+  const lyricRequest = useRef(0);
+  const generation = useRef<AbortController | null>(null);
+  const beforeApply = useRef<{ text: string; fileName?: string } | null>(null);
+
+  useEffect(() => () => {
+    audioRequest.current += 1;
+    lyricRequest.current += 1;
+    generation.current?.abort();
+    generation.current = null;
+  }, []);
 
   const [saveError, setSaveError] = useState<string | null>(null);
   const [duplicateWarning, setDuplicateWarning] = useState<string | null>(null);
@@ -94,7 +112,7 @@ export const ImportSongScreen: React.FC<ImportSongScreenProps> = ({
     return parseTimedLyrics(lyricText, durationMs, lyricFileName);
   }, [lyricText, durationMs, lyricFileName]);
 
-  const parsedLines: LyricLine[] = lyricValidation?.ok ? lyricValidation.lines : [];
+  const parsedLines: LyricLine[] = draft?.document.lines ?? (lyricValidation?.ok ? lyricValidation.lines : []);
 
   const activePreviewLineIndex = useMemo(() => {
     for (let i = parsedLines.length - 1; i >= 0; i -= 1) {
@@ -108,48 +126,134 @@ export const ImportSongScreen: React.FC<ImportSongScreenProps> = ({
 
   const handleAudioChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0] ?? null;
+    const request = ++audioRequest.current;
+    lyricRequest.current += 1;
+    cancelGeneration();
+    setDraft(null);
+    setAlignmentError(null);
+    setLyricReadError(null);
+    if (beforeApply.current) {
+      setLyricText(beforeApply.current.text);
+      setLyricFileName(beforeApply.current.fileName);
+      beforeApply.current = null;
+    }
     setAudioError(null);
     setSaveError(null);
     setDurationMs(null);
     setAudioFile(null);
+    setAudioBuffer(null);
+    setIsDecodingAudio(Boolean(file));
 
     if (!file) return;
 
-    setIsDecodingAudio(true);
     try {
       const result = await validateAndDecodeAudioFile(file);
+      if (request !== audioRequest.current) return;
       if (!result.ok) {
         setAudioError(result.message);
         return;
       }
       setAudioFile(file);
+      setAudioBuffer(result.audioBuffer);
       setAudioMimeType(result.mimeType);
       setDurationMs(result.durationMs);
       // Suggest a default title from filename if blank
-      if (!title.trim()) {
-        const base = file.name.replace(/\.(mp3|wav)$/i, '').replace(/[_-]+/g, ' ').trim();
-        if (base) setTitle(base);
-      }
+      const base = file.name.replace(/\.(mp3|wav)$/i, '').replace(/[_-]+/g, ' ').trim();
+      setTitle((current) => current.trim() ? current : base);
     } finally {
-      setIsDecodingAudio(false);
+      if (request === audioRequest.current) setIsDecodingAudio(false);
     }
   };
 
   const handleLyricFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    const request = ++lyricRequest.current;
+    setLyricReadError(null);
     if (!file) return;
-    setLyricFileName(file.name);
-    const text = await file.text();
-    setLyricText(text);
-    // Extract LRC metadata hints if present and inputs are empty
-    if (durationMs !== null) {
-      const parsed = parseTimedLyrics(text, durationMs, file.name);
-      if (parsed.ok && parsed.metadata) {
-        if (!title.trim() && parsed.metadata.title) setTitle(parsed.metadata.title);
-        if (!artist.trim() && parsed.metadata.artist) setArtist(parsed.metadata.artist);
+    try {
+      const text = await file.text();
+      if (request !== lyricRequest.current) return;
+      setManualLyrics(text, file.name);
+      // Extract LRC metadata hints if present and inputs are empty.
+      if (durationMs !== null) {
+        const parsed = parseTimedLyrics(text, durationMs, file.name);
+        if (parsed.ok) {
+          setSourceMode('readable');
+          if (parsed.metadata) {
+            const { title: hintedTitle, artist: hintedArtist } = parsed.metadata;
+            if (hintedTitle) setTitle((current) => (current.trim() ? current : hintedTitle));
+            if (hintedArtist) setArtist((current) => (current.trim() ? current : hintedArtist));
+          }
+        } else {
+          setSourceMode('editing');
+        }
+      } else {
+        setSourceMode('auto');
       }
+    } catch {
+      if (request === lyricRequest.current) setLyricReadError('Could not read the lyric file.');
     }
   };
+
+  function setManualLyrics(text: string, fileName?: string, keepAudioAssociation = false) {
+    lyricRequest.current += 1;
+    if (!keepAudioAssociation) beforeApply.current = null;
+    setLyricReadError(null);
+    setLyricFileName(fileName);
+    setLyricText(text);
+  }
+
+  function cancelGeneration() {
+    const active = generation.current;
+    generation.current = null;
+    active?.abort();
+    setAlignmentProgress(null);
+  }
+
+  async function generateLyrics(language: string) {
+    if (!audioBuffer || generation.current) return;
+    const controller = new AbortController();
+    generation.current = controller;
+    setAlignmentError(null);
+    setDraft(null);
+    try {
+      const result = await transcribeRecording(audioBuffer, {
+        signal: controller.signal,
+        language,
+        onProgress: (progress) => {
+          if (generation.current === controller) setAlignmentProgress(progress);
+        },
+      });
+      if (generation.current === controller) setDraft(result);
+    } catch (error) {
+      if (generation.current === controller) {
+        setAlignmentError(error instanceof Error ? error.message : 'Transcription failed.');
+      }
+    } finally {
+      if (generation.current === controller) cancelGeneration();
+    }
+  }
+
+  function applyDraft() {
+    if (!draft) return;
+    lyricRequest.current += 1;
+    beforeApply.current ??= { text: lyricText, fileName: lyricFileName };
+    setLyricReadError(null);
+    setLyricFileName('generated-lyrics.json');
+    setLyricText(JSON.stringify(draft.document, null, 2));
+    setSourceMode('readable');
+    setDraft(null);
+  }
+
+  const showReadablePrimary = lyricValidation?.ok === true && sourceMode !== 'editing';
+
+  function audition(onsetMs: number) {
+    const player = audioRef.current;
+    if (!player) return;
+    player.currentTime = Math.max(0, onsetMs - 300) / 1000;
+    setPreviewTimeMs(Math.round(player.currentTime * 1000));
+    void player.play().catch(() => undefined);
+  }
 
   const canSave =
     title.trim().length > 0 &&
@@ -218,14 +322,6 @@ export const ImportSongScreen: React.FC<ImportSongScreenProps> = ({
           Back to catalog
         </button>
       </header>
-
-      {prefill?.fromLookupMiss && (
-        <div className="info-banner" role="status">
-          <strong>Not saved yet:</strong> That Spotify track link is not in your local catalog yet.
-          Attach your matching audio file and timed lyrics below—next time you paste the link, it
-          will load automatically.
-        </div>
-      )}
 
       <form onSubmit={handleSubmit} className="import-form" noValidate>
         <section className="card">
@@ -309,55 +405,92 @@ export const ImportSongScreen: React.FC<ImportSongScreenProps> = ({
         </section>
 
         <section className="card">
-          <h2>3. Timed lyrics (LRC or v1 JSON)</h2>
+          <div className="label-row">
+            <h2>3. Timed lyrics (LRC, SRT, or v1 JSON)</h2>
+            {showReadablePrimary ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setSourceMode('editing')}
+              >
+                Edit timed source
+              </button>
+            ) : (
+              lyricValidation?.ok && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setSourceMode('readable')}
+                >
+                  Show readable lyrics
+                </button>
+              )
+            )}
+          </div>
+          <p className="field-hint">
+            Upload or paste timed lyrics, generate them from audio below, or align a plain lyric sheet with the Python CLI.
+          </p>
           <div className="form-field">
-            <label htmlFor="import-lyric-file">Upload .lrc or .json file</label>
+            <label htmlFor="import-lyric-file">Upload .lrc, .srt, or .json file</label>
             <input
               id="import-lyric-file"
               type="file"
-              accept=".lrc,.json,.txt,application/json,text/plain"
+              accept=".lrc,.srt,.json,.txt,application/json,application/x-subrip,text/plain"
               onChange={handleLyricFileChange}
             />
           </div>
 
-          <div className="form-field">
-            <div className="label-row">
-              <label htmlFor="import-lyric-text">Or paste timed lyrics *</label>
-              <div className="inline-actions">
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => {
-                    setLyricFileName('example.lrc');
-                    setLyricText(LRC_FORMAT_EXAMPLE);
-                  }}
-                >
-                  Insert LRC example
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => {
-                    setLyricFileName('example.json');
-                    setLyricText(JSON_FORMAT_EXAMPLE);
-                  }}
-                >
-                  Insert JSON example
-                </button>
+          {!showReadablePrimary && (
+            <div className="form-field">
+              <div className="label-row">
+                <label htmlFor="import-lyric-text">Or paste timed lyrics *</label>
+                <div className="inline-actions">
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setSourceMode('editing');
+                      setManualLyrics(LRC_FORMAT_EXAMPLE, 'example.lrc');
+                    }}
+                  >
+                    Insert LRC example
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setSourceMode('editing');
+                      setManualLyrics(SRT_FORMAT_EXAMPLE, 'example.srt');
+                    }}
+                  >
+                    Insert SRT example
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setSourceMode('editing');
+                      setManualLyrics(JSON_FORMAT_EXAMPLE, 'example.json');
+                    }}
+                  >
+                    Insert JSON example
+                  </button>
+                </div>
               </div>
+              <textarea
+                id="import-lyric-text"
+                rows={9}
+                spellCheck={false}
+                placeholder="[00:06.00]Paste LRC, SRT, or v1 word-timed JSON here..."
+                value={lyricText}
+                onChange={(e) => {
+                  setSourceMode('editing');
+                  setManualLyrics(e.target.value, undefined, true);
+                }}
+              />
             </div>
-            <textarea
-              id="import-lyric-text"
-              rows={9}
-              spellCheck={false}
-              placeholder="[00:06.00]Paste LRC lines or v1 word-timed JSON here..."
-              value={lyricText}
-              onChange={(e) => {
-                setLyricText(e.target.value);
-                setLyricFileName(undefined);
-              }}
-            />
-          </div>
+          )}
+          {lyricReadError && <p className="field-error" role="alert">{lyricReadError}</p>}
 
           {lyricValidation && !lyricValidation.ok && (
             <div className="alert alert-error" role="alert">
@@ -367,6 +500,10 @@ export const ImportSongScreen: React.FC<ImportSongScreenProps> = ({
                   <div>
                     <strong>Line-timed LRC example:</strong>
                     <pre>{LRC_FORMAT_EXAMPLE}</pre>
+                  </div>
+                  <div>
+                    <strong>Line-timed SRT example:</strong>
+                    <pre>{SRT_FORMAT_EXAMPLE}</pre>
                   </div>
                   <div>
                     <strong>Word-timed JSON (v1) example:</strong>
@@ -383,11 +520,85 @@ export const ImportSongScreen: React.FC<ImportSongScreenProps> = ({
               {formatTimingQualityLabel(computeTimingQuality(lyricValidation.lines))}).
             </div>
           )}
+
+          {showReadablePrimary && parsedLines.length > 0 && (
+            <div className="import-readable-lyrics" data-testid="import-readable-lyrics">
+              {previewUrl && durationMs !== null && (
+                <div className="preview-player">
+                  <audio
+                    ref={audioRef}
+                    controls
+                    src={previewUrl}
+                    onTimeUpdate={(e) =>
+                      setPreviewTimeMs(Math.round(e.currentTarget.currentTime * 1000))
+                    }
+                    onSeeked={(e) =>
+                      setPreviewTimeMs(Math.round(e.currentTarget.currentTime * 1000))
+                    }
+                  />
+                  <span className="preview-timestamp" aria-live="off">
+                    {formatTimestampMs(previewTimeMs)} / {formatTimestampMs(durationMs)}
+                  </span>
+                </div>
+              )}
+
+              <div className="preview-lyrics" aria-label="Synchronized lyric preview">
+                {parsedLines.map((line, idx) => (
+                  <div
+                    key={`${line.startMs}-${idx}`}
+                    className={
+                      idx === activePreviewLineIndex
+                        ? 'preview-line preview-line-active'
+                        : 'preview-line'
+                    }
+                  >
+                    <span className="preview-line-time">{formatTimestampMs(line.startMs)}</span>
+                    <div className="preview-line-text">
+                      {line.text}
+                      {draft && (
+                        <div className="inline-actions alignment-audition">
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => audition(line.startMs)}
+                          >
+                            Audition line at {formatTimestampMillis(line.startMs)}
+                          </button>
+                          {line.words?.map((word) => (
+                            <button
+                              key={word.from}
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              onClick={() => audition(word.startMs)}
+                            >
+                              Audition {line.text.slice(word.from, word.to)} at{' '}
+                              {formatTimestampMillis(word.startMs)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <AlignmentPanel
+            ready={audioBuffer !== null}
+            progress={alignmentProgress}
+            draft={draft}
+            error={alignmentError}
+            onGenerate={generateLyrics}
+            onCancel={cancelGeneration}
+            onApply={applyDraft}
+            onDiscard={() => setDraft(null)}
+          />
         </section>
 
-        {previewUrl && durationMs !== null && (
+        {!showReadablePrimary && previewUrl && durationMs !== null && (
           <section className="card" aria-labelledby="preview-heading">
-            <h2 id="preview-heading">4. Preview sync before saving</h2>
+            <h2 id="preview-heading">{draft ? '4. Preview generated draft' : '4. Preview sync before saving'}</h2>
             <p className="field-hint">
               Seek through the recording to confirm the lyrics match this exact version (intro
               length, studio vs. live).
@@ -417,7 +628,21 @@ export const ImportSongScreen: React.FC<ImportSongScreenProps> = ({
                     }
                   >
                     <span className="preview-line-time">{formatTimestampMs(line.startMs)}</span>
-                    <span className="preview-line-text">{line.text}</span>
+                    <div className="preview-line-text">
+                      {line.text}
+                      {draft && (
+                        <div className="inline-actions alignment-audition">
+                          <button type="button" className="btn btn-ghost btn-sm" onClick={() => audition(line.startMs)}>
+                            Audition line at {formatTimestampMillis(line.startMs)}
+                          </button>
+                          {line.words?.map((word) => (
+                            <button key={word.from} type="button" className="btn btn-ghost btn-sm" onClick={() => audition(word.startMs)}>
+                              Audition {line.text.slice(word.from, word.to)} at {formatTimestampMillis(word.startMs)}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -450,7 +675,11 @@ export const ImportSongScreen: React.FC<ImportSongScreenProps> = ({
             Cancel
           </button>
           <button type="submit" className="btn btn-primary" disabled={!canSave}>
-            {isSaving ? 'Saving…' : confirmReplace ? 'Replace and open song' : 'Save and open song'}
+            {isSaving
+              ? 'Saving…'
+              : confirmReplace
+                ? 'Replace and pick blanks'
+                : 'Save and pick blanks'}
           </button>
         </div>
       </form>

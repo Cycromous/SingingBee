@@ -41,7 +41,7 @@ export function openCatalogDb(dbName = DB_NAME): Promise<IDBDatabase> {
     return Promise.reject(
       new StorageError(
         'unavailable',
-        'Local browser storage (IndexedDB) is unavailable in this session. The built-in demo remains playable, but custom songs cannot be saved.',
+        'Local browser storage (IndexedDB) is unavailable in this session. Song imports require browser storage.',
       ),
     );
   }
@@ -73,7 +73,7 @@ export function openCatalogDb(dbName = DB_NAME): Promise<IDBDatabase> {
       reject(
         new StorageError(
           'unavailable',
-          request.error?.message || 'Could not open local song catalog.',
+          request.error?.message || 'Could not open the Song Catalog.',
         ),
       );
     };

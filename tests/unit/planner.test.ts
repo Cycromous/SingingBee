@@ -4,7 +4,13 @@ import {
   planChallenges,
   planManualChallenges,
 } from '../../src/game/planner';
-import { renderLineToPlainText } from '../../src/game/renderLine';
+import {
+  buildLineSegments,
+  buildLineSegmentsFromMasks,
+  indexLineMasksByLineIndex,
+  renderLineMasksToPlainText,
+  renderLineToPlainText,
+} from '../../src/game/renderLine';
 import { parseLrcLyrics } from '../../src/library/lyricParsers';
 import { BUILT_IN_DEMO_SONG } from '../../src/songs/demoSong';
 import { LyricLine } from '../../src/songs/types';
@@ -207,9 +213,9 @@ describe('planManualChallenges', () => {
       { startMs: 9950, endMs: 10000, text: 'Tail line near duration end' },
     ];
 
-    // Only line-timed sung rows are manual-eligible
-    expect(getManualEligibleLineIndices(lines)).toEqual([0, 1, 4]);
-    expect(getManualEligibleLineIndices(BUILT_IN_DEMO_SONG.lines)).toEqual([]);
+    // All non-instrumental sung rows (both line-timed and word-timed) are manual-eligible
+    expect(getManualEligibleLineIndices(lines)).toEqual([0, 1, 3, 4]);
+    expect(getManualEligibleLineIndices(BUILT_IN_DEMO_SONG.lines)).toEqual([0, 1, 2, 3]);
 
     // Empty selection
     const empty = planManualChallenges(lines, 10000, []);
@@ -261,7 +267,6 @@ describe('planManualChallenges', () => {
       { lineIndex: 1, offsetMs: 0 },
       { lineIndex: 99, offsetMs: 0 },
       { lineIndex: 2, offsetMs: 0 },
-      { lineIndex: 3, offsetMs: 0 },
       { lineIndex: 4, offsetMs: 50 },
     ]);
     expect(badPicks.ok).toBe(false);
@@ -273,5 +278,372 @@ describe('planManualChallenges', () => {
         'unsupported-offset',
       ]),
     );
+  });
+
+  it('compiles two independent stops on the same line of the Sa Umaga demo and masks each independently', () => {
+    // Line 1: "Sa umaga, tayo ay aawit."
+    // words: 0=Sa(11000), 1=umaga(11400), 2=tayo(12400), 3=ay(12800), 4=aawit(13000)
+    const result = planManualChallenges(BUILT_IN_DEMO_SONG.lines, BUILT_IN_DEMO_SONG.durationMs, [
+      { kind: 'word-span', lineIndex: 1, startWordIndex: 3, endWordIndex: 4 }, // out-of-order input
+      { kind: 'word-span', lineIndex: 1, startWordIndex: 1, endWordIndex: 1 },
+    ]);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.challenges).toHaveLength(2);
+    expect(result.challenges[0].id).not.toBe(result.challenges[1].id);
+    expect(result.challenges[0]).toMatchObject({
+      lineIndex: 1,
+      mode: 'word-span',
+      cutAtMs: 11400,
+      answerText: 'umaga',
+      hiddenWordRanges: [{ from: 3, to: 8 }],
+    });
+    expect(result.challenges[1]).toMatchObject({
+      lineIndex: 1,
+      mode: 'word-span',
+      cutAtMs: 12800,
+      answerText: 'ay aawit',
+      hiddenWordRanges: [
+        { from: 15, to: 17 },
+        { from: 18, to: 23 },
+      ],
+    });
+
+    const line = BUILT_IN_DEMO_SONG.lines[1];
+
+    // Before first reveal: both selections masked in text and ARIA
+    const segsBefore = buildLineSegments(line, result.challenges, new Set());
+    const textBefore = segsBefore.map((s) => s.text).join('');
+    const ariaBefore = segsBefore.map((s) => s.ariaLabel ?? '').join(' ');
+    expect(textBefore).toBe('Sa ____, tayo ____ ____.');
+    expect(textBefore).not.toContain('umaga');
+    expect(textBefore).not.toContain('ay aawit');
+    expect(textBefore).not.toContain('aawit');
+    expect(ariaBefore).not.toContain('umaga');
+    expect(ariaBefore).not.toContain('aawit');
+
+    // After revealing first blank ("umaga"): second blank ("ay aawit") remains masked
+    const textMid = renderLineToPlainText(
+      line,
+      result.challenges,
+      new Set([result.challenges[0].id]),
+    );
+    expect(textMid).toBe('Sa umaga, tayo ____ ____.');
+
+    // After revealing both: exact original display line
+    const textAfter = renderLineToPlainText(
+      line,
+      result.challenges,
+      new Set([result.challenges[0].id, result.challenges[1].id]),
+    );
+    expect(textAfter).toBe(line.text);
+  });
+
+  it('supports adjacent separate stops, phrases longer than 3 words, early cuts, whole-line on word-timed lines, and rejects overlaps/invalid word indices', () => {
+    // Adjacent separate stops, early cut (< 5000 ms), phrase of 4 words, and whole-line on word-timed song
+    const valid = planManualChallenges(BUILT_IN_DEMO_SONG.lines, BUILT_IN_DEMO_SONG.durationMs, [
+      { kind: 'word-span', lineIndex: 0, startWordIndex: 0, endWordIndex: 3 }, // 4 words at 1200 ms
+      { kind: 'word-span', lineIndex: 0, startWordIndex: 4, endWordIndex: 5 }, // adjacent stop at 3300 ms
+      { kind: 'whole-line', lineIndex: 2, offsetMs: -100 }, // whole-line on word-timed line
+    ]);
+    expect(valid.ok).toBe(true);
+    if (!valid.ok) return;
+    expect(valid.challenges.map((c) => c.cutAtMs)).toEqual([1200, 3300, 21400]);
+    expect(valid.challenges[0].hiddenWordRanges).toHaveLength(4);
+    expect(valid.challenges[2].mode).toBe('whole-line');
+
+    // Reject overlapping word-span ranges
+    const overlap = planManualChallenges(BUILT_IN_DEMO_SONG.lines, BUILT_IN_DEMO_SONG.durationMs, [
+      { kind: 'word-span', lineIndex: 1, startWordIndex: 1, endWordIndex: 3 },
+      { kind: 'word-span', lineIndex: 1, startWordIndex: 3, endWordIndex: 4 },
+    ]);
+    expect(overlap.ok).toBe(false);
+    expect(overlap.issues.some((i) => i.code === 'overlapping-range')).toBe(true);
+
+    // Reject whole-line combined with word-span on same occurrence
+    const combined = planManualChallenges(BUILT_IN_DEMO_SONG.lines, BUILT_IN_DEMO_SONG.durationMs, [
+      { kind: 'whole-line', lineIndex: 1, offsetMs: 0 },
+      { kind: 'word-span', lineIndex: 1, startWordIndex: 1, endWordIndex: 1 },
+    ]);
+    expect(combined.ok).toBe(false);
+    expect(combined.issues.some((i) => i.code === 'overlapping-range')).toBe(true);
+
+    // Reject invalid word indices and word-span on line-only occurrence
+    const mixedLines: LyricLine[] = [
+      { startMs: 1000, endMs: 3000, text: 'Line timed only' },
+      BUILT_IN_DEMO_SONG.lines[1],
+    ];
+    const invalidWords = planManualChallenges(mixedLines, 38000, [
+      { kind: 'word-span', lineIndex: 0, startWordIndex: 0, endWordIndex: 0 },
+      { kind: 'word-span', lineIndex: 1, startWordIndex: 3, endWordIndex: 2 },
+      { kind: 'word-span', lineIndex: 1, startWordIndex: 0, endWordIndex: 99 },
+    ]);
+    expect(invalidWords.ok).toBe(false);
+    expect(invalidWords.issues.map((i) => i.code)).toEqual(
+      expect.arrayContaining(['missing-word-timing', 'invalid-word-index']),
+    );
+  });
+
+  it('compiles range picks: single word, adjacent separate words, whole cue, multi-line passage with interior cue, backwards selection, and repeated occurrence', () => {
+    // 1) Demo passage from "ay" on line 1 (word 3) through "ako’y" on line 2 (word 2)
+    // Also test backwards selection (end before start) -> normalized into song order
+    const demoPassage = planManualChallenges(
+      BUILT_IN_DEMO_SONG.lines,
+      BUILT_IN_DEMO_SONG.durationMs,
+      [
+        {
+          kind: 'range',
+          start: { kind: 'word', lineIndex: 2, wordIndex: 2 },
+          end: { kind: 'word', lineIndex: 1, wordIndex: 3 },
+        },
+      ],
+    );
+    expect(demoPassage.ok).toBe(true);
+    if (!demoPassage.ok) return;
+    expect(demoPassage.challenges).toHaveLength(1);
+    const passage = demoPassage.challenges[0];
+    expect(passage.lineIndex).toBe(1);
+    expect(passage.cutAtMs).toBe(12800);
+    expect(passage.mode).toBe('word-span');
+    expect(passage.clueLineIndex).toBe(0);
+    expect(passage.lineMasks).toEqual([
+      {
+        lineIndex: 1,
+        mode: 'word-span',
+        hiddenWordRanges: [
+          { from: 15, to: 17 },
+          { from: 18, to: 23 },
+        ],
+      },
+      {
+        lineIndex: 2,
+        mode: 'word-span',
+        hiddenWordRanges: [
+          { from: 0, to: 2 },
+          { from: 3, to: 11 },
+          { from: 13, to: 18 },
+        ],
+      },
+    ]);
+
+    // 2) Single word + two separately committed adjacent words + whole cue
+    const singleAndAdjacent = planManualChallenges(
+      BUILT_IN_DEMO_SONG.lines,
+      BUILT_IN_DEMO_SONG.durationMs,
+      [
+        {
+          kind: 'range',
+          start: { kind: 'word', lineIndex: 1, wordIndex: 1 },
+          end: { kind: 'word', lineIndex: 1, wordIndex: 1 },
+        },
+        {
+          kind: 'range',
+          start: { kind: 'word', lineIndex: 1, wordIndex: 2 },
+          end: { kind: 'word', lineIndex: 1, wordIndex: 2 },
+        },
+        {
+          kind: 'range',
+          start: { kind: 'line', lineIndex: 3 },
+          end: { kind: 'line', lineIndex: 3 },
+          offsetMs: -100,
+        },
+      ],
+    );
+    expect(singleAndAdjacent.ok).toBe(true);
+    if (!singleAndAdjacent.ok) return;
+    expect(singleAndAdjacent.challenges.map((c) => c.cutAtMs)).toEqual([11400, 12400, 32400]);
+    expect(singleAndAdjacent.challenges[2].mode).toBe('whole-line');
+    expect(singleAndAdjacent.challenges[2].lineMasks).toEqual([
+      { lineIndex: 3, mode: 'whole-line', hiddenWordRanges: [] },
+    ]);
+
+    // 3) Partial first and last cue with a complete interior sung cue AND an interior instrumental cue
+    const mixedWithInstrumental: LyricLine[] = [
+      BUILT_IN_DEMO_SONG.lines[0],
+      BUILT_IN_DEMO_SONG.lines[1], // word-timed
+      { startMs: 14000, endMs: 16000, text: '[Instrumental]' },
+      { startMs: 16500, endMs: 20500, text: 'Line-timed interior bridge line' },
+      BUILT_IN_DEMO_SONG.lines[2], // word-timed
+      { startMs: 26000, endMs: 29000, text: 'Sa pag-ibig, ako’y laging masaya.' }, // repeated text
+    ];
+    const spanned = planManualChallenges(mixedWithInstrumental, 38000, [
+      {
+        kind: 'range',
+        start: { kind: 'word', lineIndex: 1, wordIndex: 3 },
+        end: { kind: 'word', lineIndex: 4, wordIndex: 1 },
+      },
+    ]);
+    expect(spanned.ok).toBe(true);
+    if (!spanned.ok) return;
+    expect(spanned.challenges).toHaveLength(1);
+    expect(spanned.challenges[0].cutAtMs).toBe(12800);
+    // Instrumental line 2 is skipped; interior line-timed line 3 is covered in full; repeated line 5 is untouched
+    expect(spanned.challenges[0].lineMasks?.map((m) => [m.lineIndex, m.mode])).toEqual([
+      [1, 'word-span'],
+      [3, 'whole-line'],
+      [4, 'word-span'],
+    ]);
+
+    // 4) Repeated occurrence: picking only line 5 leaves line 4 untouched
+    const repeatOnly = planManualChallenges(mixedWithInstrumental, 38000, [
+      {
+        kind: 'range',
+        start: { kind: 'line', lineIndex: 5 },
+        end: { kind: 'line', lineIndex: 5 },
+      },
+    ]);
+    expect(repeatOnly.ok).toBe(true);
+    if (!repeatOnly.ok) return;
+    expect(repeatOnly.challenges[0].lineMasks).toEqual([
+      { lineIndex: 5, mode: 'whole-line', hiddenWordRanges: [] },
+    ]);
+  });
+
+  it('rejects invalid range endpoints, overlaps across passages, and non-zero offset on word starts', () => {
+    const mixedLines: LyricLine[] = [
+      { startMs: 1000, endMs: 3000, text: '[Instrumental]' },
+      { startMs: 4000, endMs: 7000, text: 'Line timed only cue' },
+      BUILT_IN_DEMO_SONG.lines[1],
+      BUILT_IN_DEMO_SONG.lines[2],
+    ];
+
+    // Instrumental endpoint rejected
+    const inst = planManualChallenges(mixedLines, 38000, [
+      {
+        kind: 'range',
+        start: { kind: 'line', lineIndex: 0 },
+        end: { kind: 'line', lineIndex: 1 },
+      },
+    ]);
+    expect(inst.ok).toBe(false);
+    expect(inst.issues.some((i) => i.lineIndex === 0 && i.code === 'ineligible-line')).toBe(true);
+
+    // Word endpoint on line-timed cue rejected
+    const missingTiming = planManualChallenges(mixedLines, 38000, [
+      {
+        kind: 'range',
+        start: { kind: 'word', lineIndex: 1, wordIndex: 0 },
+        end: { kind: 'word', lineIndex: 2, wordIndex: 1 },
+      },
+    ]);
+    expect(missingTiming.ok).toBe(false);
+    expect(
+      missingTiming.issues.some((i) => i.lineIndex === 1 && i.code === 'missing-word-timing'),
+    ).toBe(true);
+
+    // Non-zero offset on word-start range rejected
+    const badOffset = planManualChallenges(mixedLines, 38000, [
+      {
+        kind: 'range',
+        start: { kind: 'word', lineIndex: 2, wordIndex: 1 },
+        end: { kind: 'word', lineIndex: 2, wordIndex: 2 },
+        offsetMs: -100,
+      },
+    ]);
+    expect(badOffset.ok).toBe(false);
+    expect(badOffset.issues.some((i) => i.code === 'unsupported-offset')).toBe(true);
+
+    // Multi-line passage overlapping an interior saved block identifies conflicting line
+    const overlap = planManualChallenges(mixedLines, 38000, [
+      {
+        kind: 'range',
+        start: { kind: 'word', lineIndex: 2, wordIndex: 1 },
+        end: { kind: 'word', lineIndex: 2, wordIndex: 1 },
+      },
+      {
+        kind: 'range',
+        start: { kind: 'line', lineIndex: 1 },
+        end: { kind: 'line', lineIndex: 3 },
+      },
+    ]);
+    expect(overlap.ok).toBe(false);
+    expect(overlap.issues.some((i) => i.lineIndex === 2 && i.code === 'overlapping-range')).toBe(
+      true,
+    );
+  });
+
+  it('renders multi-line masks, boundary punctuation, UTF-16 offsets with supplementary characters, and two blocks sharing a passage boundary', () => {
+    // 1) Supplementary Unicode character (surrogate pair, length 2 in UTF-16) preceding a selected word
+    const emojiLine: LyricLine = {
+      startMs: 5000,
+      endMs: 9000,
+      text: '🌟 Sa pag-ibig, ako’y masaya!',
+      words: [
+        { from: 3, to: 5, startMs: 5000 }, // Sa
+        { from: 6, to: 14, startMs: 5600 }, // pag-ibig
+        { from: 16, to: 21, startMs: 6500 }, // ako’y
+        { from: 22, to: 28, startMs: 7400 }, // masaya
+      ],
+    };
+    const emojiPlan = planManualChallenges([emojiLine], 15000, [
+      {
+        kind: 'range',
+        start: { kind: 'word', lineIndex: 0, wordIndex: 1 },
+        end: { kind: 'word', lineIndex: 0, wordIndex: 2 },
+      },
+    ]);
+    expect(emojiPlan.ok).toBe(true);
+    if (!emojiPlan.ok) return;
+    const emojiMasks = indexLineMasksByLineIndex(emojiPlan.challenges);
+    const maskedEmojiSegs = buildLineSegmentsFromMasks(emojiLine, emojiMasks.get(0), new Set());
+    expect(maskedEmojiSegs.map((s) => s.text).join('')).toBe('🌟 Sa ____, ____ masaya!');
+    expect(maskedEmojiSegs.map((s) => s.ariaLabel ?? '').join(' ')).not.toContain('pag-ibig');
+    expect(maskedEmojiSegs.map((s) => s.ariaLabel ?? '').join(' ')).not.toContain('ako’y');
+    expect(
+      renderLineMasksToPlainText(emojiLine, emojiMasks.get(0), new Set([emojiPlan.challenges[0].id])),
+    ).toBe(emojiLine.text);
+
+    // 2) Two blocks sharing line 2 on opposite sides of a passage boundary:
+    // Block 1: passage from line 1 "ay" (w3) through line 2 "ako’y" (w2)
+    // Block 2: line 2 "laging" (w3) through "masaya" (w4)
+    const boundaryPlan = planManualChallenges(
+      BUILT_IN_DEMO_SONG.lines,
+      BUILT_IN_DEMO_SONG.durationMs,
+      [
+        {
+          kind: 'range',
+          start: { kind: 'word', lineIndex: 1, wordIndex: 3 },
+          end: { kind: 'word', lineIndex: 2, wordIndex: 2 },
+        },
+        {
+          kind: 'range',
+          start: { kind: 'word', lineIndex: 2, wordIndex: 3 },
+          end: { kind: 'word', lineIndex: 2, wordIndex: 4 },
+        },
+      ],
+    );
+    expect(boundaryPlan.ok).toBe(true);
+    if (!boundaryPlan.ok) return;
+    expect(boundaryPlan.challenges).toHaveLength(2);
+    const [passageChallenge, tailChallenge] = boundaryPlan.challenges;
+    const maskMap = indexLineMasksByLineIndex(boundaryPlan.challenges);
+
+    const line1 = BUILT_IN_DEMO_SONG.lines[1];
+    const line2 = BUILT_IN_DEMO_SONG.lines[2];
+
+    // Before any reveal: both current and previous-line rendering conceal both blocks
+    expect(renderLineMasksToPlainText(line1, maskMap.get(1), new Set())).toBe(
+      'Sa umaga, tayo ____ ____.',
+    );
+    expect(renderLineMasksToPlainText(line2, maskMap.get(2), new Set())).toBe(
+      '____ ____, ____ ____ ____.',
+    );
+
+    // After revealing passageChallenge ONLY:
+    // line 1 (now previous/clue line when line 2 is active) is fully revealed,
+    // line 2 reveals "Sa pag-ibig, ako’y" while "laging masaya" stays masked!
+    const afterPassageRevealed = new Set([passageChallenge.id]);
+    expect(renderLineMasksToPlainText(line1, maskMap.get(1), afterPassageRevealed)).toBe(
+      line1.text,
+    );
+    const line2MidSegs = buildLineSegmentsFromMasks(line2, maskMap.get(2), afterPassageRevealed);
+    expect(line2MidSegs.map((s) => s.text).join('')).toBe('Sa pag-ibig, ako’y ____ ____.');
+    expect(line2MidSegs.map((s) => s.ariaLabel ?? '').join(' ')).not.toContain('laging');
+    expect(line2MidSegs.map((s) => s.ariaLabel ?? '').join(' ')).not.toContain('masaya');
+
+    // After revealing tailChallenge as well: exact original display text
+    const afterBoth = new Set([passageChallenge.id, tailChallenge.id]);
+    expect(renderLineMasksToPlainText(line2, maskMap.get(2), afterBoth)).toBe(line2.text);
   });
 });
